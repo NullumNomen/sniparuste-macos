@@ -2,6 +2,7 @@ mod annot;
 mod app;
 mod autostart;
 mod canvas;
+mod closed;
 mod config;
 mod export;
 mod fx;

@@ -16,7 +16,7 @@ use std::time::Instant;
 pub fn copy_image(img: &Dib) -> bool {
     let t = Instant::now();
     let mut png = Vec::new();
-    let encoded = encode_png(&mut png, img.pixels(), img.w as u32, img.h as u32, img.density);
+    let encoded = encode_png(&mut png, img);
     let board = NSPasteboard::generalPasteboard();
     board.clearContents();
     let ok = encoded.is_ok() && board.setData_forType(Some(&NSData::with_bytes(&png)), unsafe { NSPasteboardTypePNG });
@@ -50,21 +50,26 @@ pub fn paste_image() -> Option<Dib> {
     Dib::from_image(&exact, density)
 }
 
-/// `density` is noted as the resolution, so Retina pictures open at their size.
-pub fn encode_png(out: impl Write, px: &[u32], w: u32, h: u32, density: i32) -> Result<(), png::EncodingError> {
-    let mut data = vec![0u8; px.len() * 3];
-    for (o, p) in data.chunks_exact_mut(3).zip(px) {
-        o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
-    }
-    let mut e = png::Encoder::new(out, w, h);
+/// The density is noted as the resolution, so Retina pictures open at their size.
+pub fn encode_png(out: impl Write, img: &Dib) -> Result<(), png::EncodingError> {
+    let mut e = png::Encoder::new(out, img.w as u32, img.h as u32);
     e.set_color(png::ColorType::Rgb);
     e.set_depth(png::BitDepth::Eight);
     e.set_compression(png::Compression::Fast);
     // 72 or 144 dots per inch, in dots per meter.
-    let ppu = if density == 2 { 5669 } else { 2835 };
+    let ppu = if img.density == 2 { 5669 } else { 2835 };
     e.set_pixel_dims(Some(png::PixelDimensions { xppu: ppu, yppu: ppu, unit: png::Unit::Meter }));
     let mut w = e.write_header()?;
-    w.write_image_data(&data)?;
+    // Line by line, so it needs hardly any memory.
+    let mut s = w.stream_writer_with_size(64 << 10)?;
+    let mut line = vec![0u8; img.w as usize * 3];
+    for row in img.pixels().chunks_exact(img.w as usize) {
+        for (o, p) in line.chunks_exact_mut(3).zip(row) {
+            o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+        s.write_all(&line)?;
+    }
+    s.finish()?;
     w.finish()
 }
 
@@ -77,7 +82,7 @@ pub fn stamp() -> String {
     )
 }
 
-fn write_png(dir: &Path, px: &[u32], w: u32, h: u32, density: i32) -> Result<PathBuf, String> {
+fn write_png(dir: &Path, img: &Dib) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let base = stamp();
     for n in 0..100 {
@@ -87,7 +92,7 @@ fn write_png(dir: &Path, px: &[u32], w: u32, h: u32, density: i32) -> Result<Pat
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(f) => {
                 let mut b = BufWriter::new(f);
-                encode_png(&mut b, px, w, h, density).map_err(|e| e.to_string())?;
+                encode_png(&mut b, img).map_err(|e| e.to_string())?;
                 b.flush().map_err(|e| e.to_string())?;
                 return Ok(path);
             }
@@ -102,16 +107,14 @@ static PENDING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 /// Encodes and writes on a worker thread so the UI never waits; `done` runs there.
 pub fn save(img: &Dib, dir: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
-    let density = img.density;
-    spawn(img, move |px, w, h| write_png(&dir, px, w, h, density), done);
+    spawn(img, move |img| write_png(&dir, img), done);
 }
 
 /// Saves to a path the user picked, replacing the file if it exists.
 pub fn save_as(img: &Dib, path: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
-    let density = img.density;
-    let write = move |px: &[u32], w, h| {
+    let write = move |img: &Dib| {
         let mut b = BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
-        encode_png(&mut b, px, w, h, density).map_err(|e| e.to_string())?;
+        encode_png(&mut b, img).map_err(|e| e.to_string())?;
         b.flush().map_err(|e| e.to_string())?;
         Ok(path)
     };
@@ -120,14 +123,14 @@ pub fn save_as(img: &Dib, path: PathBuf, done: impl FnOnce(Result<PathBuf, Strin
 
 fn spawn(
     img: &Dib,
-    write: impl FnOnce(&[u32], u32, u32) -> Result<PathBuf, String> + Send + 'static,
+    write: impl FnOnce(&Dib) -> Result<PathBuf, String> + Send + 'static,
     done: impl FnOnce(Result<PathBuf, String>) + Send + 'static,
 ) {
-    let (px, w, h) = (img.pixels().to_vec(), img.w as u32, img.h as u32);
+    let Some(img) = img.copy() else { return done(Err(tr("内存不足。", "Out of memory.").into())) };
     let job = std::thread::spawn(move || {
         let t = Instant::now();
-        let r = write(&px, w, h);
-        log::write(&format!("save {w}x{h} {r:?} {:.1}ms", t.elapsed().as_secs_f64() * 1e3));
+        let r = write(&img);
+        log::write(&format!("save {}x{} {r:?} {:.1}ms", img.w, img.h, t.elapsed().as_secs_f64() * 1e3));
         done(r);
     });
     if let Ok(mut p) = PENDING.lock() {
@@ -151,7 +154,9 @@ mod tests {
     #[test]
     fn png_round_trip() {
         let mut out = Vec::new();
-        encode_png(&mut out, &[0xFF112233, 0x00445566], 2, 1, 2).unwrap();
+        let mut d = Dib::new(2, 1).unwrap();
+        d.pixels_mut().copy_from_slice(&[0xFF112233, 0x00445566]);
+        encode_png(&mut out, &d).unwrap();
         let mut r = png::Decoder::new(&out[..]).read_info().unwrap();
         let mut buf = vec![0; r.output_buffer_size()];
         r.next_frame(&mut buf).unwrap();

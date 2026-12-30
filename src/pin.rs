@@ -2,6 +2,7 @@
 //! graphics chip scales the picture, so an idle pin costs nothing.
 
 use crate::canvas::Dib;
+use crate::closed::Closed;
 use crate::fx::{self, Turn};
 use crate::geom::R;
 use crate::lang::tr;
@@ -150,7 +151,7 @@ impl Pin {
 
 thread_local! {
     static PINS: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
-    static CLOSED: RefCell<Vec<(Dib, State)>> = const { RefCell::new(Vec::new()) };
+    static CLOSED: RefCell<Vec<(Closed, State)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The number that names a pin's window.
@@ -284,12 +285,17 @@ fn close(id: Id) {
     let Some(pin) = remove(id) else { return };
     let state = pin.saved();
     CLOSED.with_borrow_mut(|c| {
-        c.push((pin.img, state));
-        let pixels = |p: &(Dib, State)| p.0.w as i64 * p.0.h as i64;
+        c.push((Closed::new(pin.img), state));
+        let pixels = |p: &(Closed, State)| p.0.pixels;
         while c.len() > 1 && (c.len() > KEEP_COUNT || c.iter().map(pixels).sum::<i64>() > KEEP_PIXELS) {
             c.remove(0);
         }
     });
+}
+
+/// Bytes used by the closed pins once all are packed; for `--selftest`.
+pub fn packed() -> Option<usize> {
+    CLOSED.with_borrow(|c| c.iter().map(|c| c.0.packed()).sum())
 }
 
 /// Drops the closed pins; for `--selftest`.
@@ -304,7 +310,7 @@ pub fn close_all() {
 /// Brings back the most recently closed pin.
 pub fn restore() -> bool {
     match CLOSED.with_borrow_mut(|c| c.pop()) {
-        Some((img, state)) => revive(img, state),
+        Some((c, state)) => c.take().is_some_and(|img| revive(img, state)),
         None => false,
     }
 }

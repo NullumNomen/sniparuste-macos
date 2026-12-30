@@ -35,7 +35,7 @@ fn ms(t: Instant) -> f64 {
 
 fn picture(dir: &Path, name: &str, d: &Dib) {
     let f = std::fs::File::create(dir.join(name)).expect("create png");
-    export::encode_png(std::io::BufWriter::new(f), d.pixels(), d.w as u32, d.h as u32, d.density).expect("encode png");
+    export::encode_png(std::io::BufWriter::new(f), d).expect("encode png");
 }
 
 fn wait(seconds: f64) {
@@ -87,33 +87,36 @@ pub fn run(dir: &str) {
     // A Retina screen that is not there; its windows are never shown.
     let frame = CGRect::new(CGPoint::ZERO, CGSize::new(W as f64 / 2.0, H as f64 / 2.0));
     let desktop = Desktop { screens: vec![screen::Screen::made_up(frame, 2)], scale: 2 };
+    // macOS lets go of what an event has used after each event; so do we here.
     for dim in [true, false] {
-        let shot = fake_screen();
-        let t = Instant::now();
-        let mut o = Overlay::new(shot, (0, 0), dim, &desktop.areas(), (500, 400), 2.0).expect("overlay");
-        o.attach(&desktop);
-        let _ = writeln!(out, "4K overlay dim={dim}: prepared in {:.1}ms", ms(t));
-        o.mouse_down((600, 500));
-        let (mut total, mut max) = (0f64, 0f64);
-        for i in 1..=200 {
+        objc2::rc::autoreleasepool(|_| {
+            let shot = fake_screen();
             let t = Instant::now();
-            o.mouse_move((600 + i * 12, 500 + i * 6));
-            let e = ms(t);
-            total += e;
-            max = max.max(e);
-        }
-        let _ = writeln!(out, "  drag step: avg {:.2}ms, max {max:.2}ms", total / 200.0);
-        let show = |o: &Overlay, name: &str| picture(dir, &format!("{name}-dim-{dim}.png"), &o.picture().expect("picture"));
-        show(&o, "drag");
-        o.mouse_up((3000, 1700));
-        show(&o, "selected");
-        let _ = writeln!(out, "  {}", overlay::exercise(&mut o));
-        show(&o, "annotated");
-        if dim {
-            for tool in [Tool::Pen, Tool::Mosaic] {
-                let _ = writeln!(out, "  {}", overlay::scribble(&mut o, tool));
+            let mut o = Overlay::new(shot, (0, 0), dim, &desktop.areas(), (500, 400), 2.0).expect("overlay");
+            o.attach(&desktop);
+            let _ = writeln!(out, "4K overlay dim={dim}: prepared in {:.1}ms", ms(t));
+            o.mouse_down((600, 500));
+            let (mut total, mut max) = (0f64, 0f64);
+            for i in 1..=200 {
+                let t = Instant::now();
+                o.mouse_move((600 + i * 12, 500 + i * 6));
+                let e = ms(t);
+                total += e;
+                max = max.max(e);
             }
-        }
+            let _ = writeln!(out, "  drag step: avg {:.2}ms, max {max:.2}ms", total / 200.0);
+            let show = |o: &Overlay, name: &str| picture(dir, &format!("{name}-dim-{dim}.png"), &o.picture().expect("picture"));
+            show(&o, "drag");
+            o.mouse_up((3000, 1700));
+            show(&o, "selected");
+            let _ = writeln!(out, "  {}", overlay::exercise(&mut o));
+            show(&o, "annotated");
+            if dim {
+                for tool in [Tool::Pen, Tool::Mosaic] {
+                    let _ = writeln!(out, "  {}", overlay::scribble(&mut o, tool));
+                }
+            }
+        });
     }
     let mut hovered = None;
     let line = overlay::hover(fake_screen(), &desktop.areas(), &desktop, |o| hovered = o.picture()).expect("hover");
@@ -124,14 +127,32 @@ pub fn run(dir: &str) {
     let mut times = Vec::new();
     for _ in 0..5 {
         let t = Instant::now();
-        pin::create(shot.crop(&shot.bounds()).expect("crop"), CGPoint::ZERO);
-        times.push(ms(t));
-        pin::close_all();
+        objc2::rc::autoreleasepool(|_| {
+            pin::create(shot.crop(&shot.bounds()).expect("crop"), CGPoint::ZERO);
+            times.push(ms(t));
+            pin::close_all();
+        });
     }
     let _ = writeln!(out, "4K pin, crop to shown: {times:.1?} ms");
-    while pin::restore() {}
-    pin::close_all();
+    let (t, before) = (Instant::now(), memory());
+    while pin::packed().is_none() && ms(t) < 5000.0 {
+        wait(0.005);
+    }
+    let bytes = pin::packed().map(|b| b as f64 / 1e6);
+    let _ = writeln!(out, "closed 4K pins packed after {:.0} ms: {bytes:.1?} MB, memory {before:.0} -> {:.0} MB", ms(t), memory());
+    let mut times = Vec::new();
+    loop {
+        let t = Instant::now();
+        if !objc2::rc::autoreleasepool(|_| pin::restore()) {
+            break;
+        }
+        times.push(ms(t));
+    }
+    let shown = memory();
+    objc2::rc::autoreleasepool(|_| pin::close_all());
     pin::forget();
+    wait(0.3);
+    let _ = writeln!(out, "restored in {times:.1?} ms; memory {shown:.0} MB, all closed and dropped {:.0} MB", memory());
     let small = || shot.crop(&R::new(300, 300, 700, 540)).expect("crop");
     let _ = writeln!(out, "{}", pin::exercise(small(), CGPoint::new(300.0, 300.0)));
 
@@ -173,7 +194,7 @@ pub fn run(dir: &str) {
     let _ = writeln!(out, "memory before/after 200 cycles: {before:.0} / {:.0} MB", memory());
 
     let t = Instant::now();
-    let _ = export::encode_png(std::io::sink(), shot.pixels(), W as u32, H as u32, 2);
+    let _ = export::encode_png(std::io::sink(), &shot);
     let _ = writeln!(out, "4K PNG encode (on another thread in the app): {:.1}ms", ms(t));
     print!("{out}");
     std::fs::write(dir.join("selftest.txt"), out).expect("write report");

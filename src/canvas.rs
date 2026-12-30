@@ -7,7 +7,7 @@ use objc2_core_graphics::*;
 use objc2_core_text::*;
 use objc2_quartz_core::CALayer;
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::ptr::{null_mut, NonNull};
 
 /// Where to draw: the pixels of a `Dib`, limited to `clip`.
 #[derive(Clone, Copy)]
@@ -28,13 +28,33 @@ pub struct Dib {
     pub density: i32,
 }
 
+/// From this size on, memory comes straight from macOS and goes straight back.
+/// The allocator would keep large blocks for later use, after a few pictures
+/// far more than the rest of the program needs.
+const LARGE: usize = 256 << 10;
+
+/// Zeroed memory; None if there is not enough.
+fn reserve(bytes: usize) -> Option<*mut c_void> {
+    unsafe {
+        let p = if bytes < LARGE {
+            libc::calloc(bytes, 1)
+        } else {
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            libc::mmap(null_mut(), bytes, access, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0)
+        };
+        (!p.is_null() && p != libc::MAP_FAILED).then_some(p)
+    }
+}
+
+// It owns its pixels.
+unsafe impl Send for Dib {}
+
 impl Dib {
     pub fn new(w: i32, h: i32) -> Option<Dib> {
         if w <= 0 || h <= 0 {
             return None;
         }
-        let px = vec![0u32; w as usize * h as usize].into_boxed_slice();
-        let bits = Box::into_raw(px) as *mut u32;
+        let bits = reserve(w as usize * h as usize * 4)? as *mut u32;
         Some(Dib { dc: Dc { bits, w, h, clip: R::new(0, 0, w, h) }, w, h, density: 1 })
     }
 
@@ -95,25 +115,25 @@ impl Dib {
         if r.is_empty() || r.intersect(&self.bounds()) != *r {
             return None;
         }
-        let part;
-        let d = if *r == self.bounds() {
-            self
-        } else {
-            part = self.crop(r)?;
-            &part
-        };
-        d.whole_image(FORMAT)
+        self.crop(r)?.into_image(FORMAT)
     }
 
     /// Like `image`, taking the top byte as opacity (colors premultiplied).
     pub fn image_with_alpha(&self) -> Option<CFRetained<CGImage>> {
-        self.whole_image(CGBitmapInfo(CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0))
+        self.copy()?.into_image(CGBitmapInfo(CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0))
     }
 
-    fn whole_image(&self, format: CGBitmapInfo) -> Option<CFRetained<CGImage>> {
-        let d = self;
-        let data = unsafe { CFData::new(None, d.dc.bits as *const u8, d.len() as isize * 4) }?;
-        let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    pub fn copy(&self) -> Option<Dib> {
+        self.crop(&self.bounds())
+    }
+
+    fn into_image(self, format: CGBitmapInfo) -> Option<CFRetained<CGImage>> {
+        unsafe extern "C-unwind" fn release(d: *mut c_void, _: NonNull<c_void>, _: usize) {
+            drop(unsafe { Box::from_raw(d as *mut Dib) });
+        }
+        // The image owns the picture from here on.
+        let d: &Dib = Box::leak(Box::new(self));
+        let provider = unsafe { CGDataProvider::with_data(d as *const Dib as _, d.dc.bits as _, d.len() * 4, Some(release)) }?;
         let space = srgb();
         unsafe {
             CGImage::new(
@@ -152,7 +172,12 @@ impl Dib {
 impl Drop for Dib {
     fn drop(&mut self) {
         unsafe {
-            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.dc.bits, self.len())));
+            match self.len() * 4 {
+                bytes if bytes < LARGE => libc::free(self.dc.bits as _),
+                bytes => {
+                    libc::munmap(self.dc.bits as _, bytes);
+                }
+            }
         }
     }
 }

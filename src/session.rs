@@ -36,14 +36,8 @@ pub struct State {
     pub invert: bool,
 }
 
-struct Pixels {
-    w: i32,
-    h: i32,
-    px: Vec<u32>,
-}
-
 enum Job {
-    Save { images: Vec<(u64, Pixels)>, index: String, keep: HashSet<u64> },
+    Save { images: Vec<(u64, Dib)>, index: String, keep: HashSet<u64> },
     Clear,
 }
 
@@ -53,7 +47,7 @@ struct Session {
     /// Images that are on disk or on their way there.
     written: HashSet<u64>,
     index: String,
-    loading: Option<Receiver<(State, Pixels)>>,
+    loading: Option<Receiver<(State, Dib)>>,
 }
 
 thread_local! {
@@ -163,10 +157,7 @@ pub fn take_loaded() {
         // The borrow must end before a window is created.
         let next = SESSION.with_borrow(|s| s.as_ref().and_then(|s| s.loading.as_ref()).map(|l| l.try_recv()));
         match next {
-            Some(Ok((state, p))) => {
-                let Some(mut img) = Dib::new(p.w, p.h) else { continue };
-                img.density = state.density.clamp(1, 2);
-                img.pixels_mut().copy_from_slice(&p.px);
+            Some(Ok((state, img))) => {
                 let id = state.image;
                 if pin::revive(img, state) {
                     SESSION.with_borrow_mut(|s| s.as_mut().map(|s| s.written.insert(id)));
@@ -197,7 +188,7 @@ pub fn save() {
         let keep: HashSet<u64> = pins.iter().map(|p| p.image).collect();
         let mut images = Vec::new();
         for id in keep.difference(&s.written) {
-            pin::with_image(*id, |d| images.push((*id, Pixels { w: d.w, h: d.h, px: d.pixels().to_vec() })));
+            pin::with_image(*id, |d| images.extend(d.copy().map(|d| (*id, d))));
         }
         s.written = keep.clone();
         s.index = index.clone();
@@ -252,11 +243,11 @@ fn replace(path: &Path, f: impl FnOnce(&mut BufWriter<fs::File>) -> std::io::Res
     fs::rename(tmp, path)
 }
 
-fn write(dir: &Path, images: &[(u64, Pixels)], index: &str, keep: &HashSet<u64>) -> std::io::Result<()> {
+fn write(dir: &Path, images: &[(u64, Dib)], index: &str, keep: &HashSet<u64>) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     for (id, p) in images {
         replace(&image_path(dir, *id), |b| {
-            export::encode_png(b, &p.px, p.w as u32, p.h as u32, 1).map_err(std::io::Error::other)
+            export::encode_png(b, p).map_err(std::io::Error::other)
         })?;
     }
     replace(&dir.join(INDEX), |b| b.write_all(index.as_bytes()))?;
@@ -289,14 +280,14 @@ fn clear(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Calls `f` for each saved pin, bottom one first, until it returns false.
-fn load(dir: &Path, mut f: impl FnMut(State, Pixels) -> bool) {
+fn load(dir: &Path, mut f: impl FnMut(State, Dib) -> bool) {
     let Ok(text) = fs::read_to_string(dir.join(INDEX)) else { return };
     let index = parse(&text).unwrap_or_else(|e| {
         log::write(&format!("session: bad index: {e}"));
         Vec::new()
     });
     for s in index {
-        match read_png(&image_path(dir, s.image)) {
+        match fs::File::open(image_path(dir, s.image)).map_err(|e| e.to_string()).and_then(|f| read_png(f, s.density)) {
             Ok(p) => {
                 if !f(s, p) {
                     return;
@@ -307,17 +298,22 @@ fn load(dir: &Path, mut f: impl FnMut(State, Pixels) -> bool) {
     }
 }
 
-fn read_png(path: &Path) -> Result<Pixels, String> {
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut r = png::Decoder::new(file).read_info().map_err(|e| e.to_string())?;
+/// Reads a picture written by `export::encode_png`.
+pub fn read_png(from: impl std::io::Read, density: i32) -> Result<Dib, String> {
+    let mut r = png::Decoder::new(from).read_info().map_err(|e| e.to_string())?;
     let (w, h) = (r.info().width, r.info().height);
     if r.output_color_type() != (png::ColorType::Rgb, png::BitDepth::Eight) || w > 65_535 || h > 65_535 {
         return Err("unexpected format".into());
     }
-    let mut buf = vec![0; r.output_buffer_size()];
-    r.next_frame(&mut buf).map_err(|e| e.to_string())?;
-    let px = buf.chunks_exact(3).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
-    Ok(Pixels { w: w as i32, h: h as i32, px })
+    let mut d = Dib::new(w as i32, h as i32).ok_or("no memory")?;
+    d.density = density.clamp(1, 2);
+    for line in d.pixels_mut().chunks_exact_mut(w as usize) {
+        let row = r.next_row().map_err(|e| e.to_string())?.ok_or("incomplete")?;
+        for (o, p) in line.iter_mut().zip(row.data().chunks_exact(3)) {
+            *o = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+        }
+    }
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -327,14 +323,16 @@ mod tests {
     fn state(image: u64) -> State {
         State { image, x: -5.5, y: 7.0, scale: 1.0 / 3.0, density: 2, alpha: 95, topmost: false, gray: true, invert: false }
     }
-    fn image(c: u32) -> Pixels {
-        Pixels { w: 3, h: 2, px: vec![c; 6] }
+    fn image(c: u32) -> Dib {
+        let mut d = Dib::new(3, 2).unwrap();
+        d.pixels_mut().fill(c);
+        d
     }
     fn loaded(dir: &Path) -> Vec<(State, u32)> {
         let mut v = Vec::new();
         load(dir, |s, p| {
-            assert_eq!((p.w, p.h, p.px.len()), (3, 2, 6));
-            v.push((s, p.px[0]));
+            assert_eq!((p.w, p.h, p.density), (3, 2, 2));
+            v.push((s, p.pixels()[0]));
             true
         });
         v

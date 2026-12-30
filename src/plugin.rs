@@ -198,17 +198,17 @@ fn read(dir: &Path) -> Result<Plugin, String> {
 /// Hands the picture to plugin `index` and returns at once.
 pub fn run(index: usize, img: &Dib) {
     let Some(&p) = active().get(index) else { return };
-    let (px, w, h, density) = (img.pixels().to_vec(), img.w as u32, img.h as u32, img.density);
+    let Some(img) = img.copy() else { return };
     std::thread::spawn(move || {
         let t = Instant::now();
         let mut png = Vec::new();
-        let r = match export::encode_png(&mut png, &px, w, h, density) {
+        let r = match export::encode_png(&mut png, &img) {
             Ok(()) => execute(&p.exe, &png, p.timeout),
             Err(e) => Err(e.to_string()),
         };
         // The text itself is private and stays out of the log.
         let what = r.as_ref().map(|s| s.chars().count());
-        log::write(&format!("plugin {} {w}x{h} characters={what:?} {:.0}ms", p.name, t.elapsed().as_secs_f64() * 1e3));
+        log::write(&format!("plugin {} {}x{} characters={what:?} {:.0}ms", p.name, img.w, img.h, t.elapsed().as_secs_f64() * 1e3));
         if let Ok(mut d) = DONE.lock() {
             d.push((p, r));
         }
