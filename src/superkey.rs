@@ -144,7 +144,7 @@ extern "C-unwind" fn on_event(_: CGEventTapProxy, kind: CGEventType, e: NonNull<
         CGEventType::LeftMouseDown if state == NONE && key != 0 && held(e) == key && !overlay::is_open() => {
             STATE.store(DRAG, Relaxed);
             let p = CGEvent::location(Some(e));
-            app::on_main(move || app::snip(Some(p)));
+            app::on_main(move || app::snip(Some(p), true));
             return null_mut(); // the window below must not notice the drag
         }
         CGEventType::LeftMouseDragged if state == DRAG => {

@@ -159,9 +159,8 @@ pub fn take_loaded() {
         match next {
             Some(Ok((state, img))) => {
                 let id = state.image;
-                if pin::revive(img, state) {
-                    SESSION.with_borrow_mut(|s| s.as_mut().map(|s| s.written.insert(id)));
-                }
+                pin::revive(img, state);
+                SESSION.with_borrow_mut(|s| s.as_mut().map(|s| s.written.insert(id)));
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 SESSION.with_borrow_mut(|s| s.as_mut().map(|s| s.loading = None));
@@ -299,7 +298,11 @@ fn load(dir: &Path, mut f: impl FnMut(State, Dib) -> bool) {
 }
 
 /// Reads a picture written by `export::encode_png`.
-pub fn read_png(from: impl std::io::Read, density: i32) -> Result<Dib, String> {
+pub fn read_png(mut from: impl std::io::Read, density: i32) -> Result<Dib, String> {
+    read(&mut from, density)
+}
+
+fn read(from: &mut dyn std::io::Read, density: i32) -> Result<Dib, String> {
     let mut r = png::Decoder::new(from).read_info().map_err(|e| e.to_string())?;
     let (w, h) = (r.info().width, r.info().height);
     if r.output_color_type() != (png::ColorType::Rgb, png::BitDepth::Eight) || w > 65_535 || h > 65_535 {

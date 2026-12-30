@@ -125,6 +125,8 @@ pub struct Overlay {
     locked: Option<R>,
     /// Started by the super key: letting go pins at once.
     quick: bool,
+    /// Pins as soon as something is selected, and copies it.
+    pin: bool,
     /// Width of a round handle.
     knob: i32,
 }
@@ -173,6 +175,7 @@ impl Overlay {
             finding: None,
             locked: None,
             quick: false,
+            pin: false,
             knob: 2 * px(5.0),
             shot,
         })
@@ -310,7 +313,7 @@ impl Overlay {
         self.mode = mode;
         let old = self.scene;
         let mon = self.monitor(self.cursor);
-        let settled = matches!(mode, Mode::Selected | Mode::Drawing);
+        let settled = matches!(mode, Mode::Selected | Mode::Drawing) && !self.pin;
         let bar = sel.filter(|_| settled).map(|s| {
             let m = self.monitor((s.r - 1, s.b - 1));
             place_toolbar(&s, self.bar.w, self.bar.h, self.px(8.0), &m)
@@ -693,6 +696,24 @@ impl Overlay {
         }
     }
 
+    /// `mouse_up` when snipping only to pin; true once there is something to
+    /// pin. A click on the bare desktop would be the whole screen, hardly ever
+    /// on purpose, so it does nothing unless the wheel chose that.
+    fn release_to_pin(&mut self, p: (i32, i32)) -> bool {
+        self.mouse_move(p);
+        if matches!(self.mode, Mode::Pressed(_)) {
+            let mon = self.monitor(p);
+            let bare = !self.windows.iter().any(|w| w.contains(p)) && self.scene.sel.is_none_or(|s| s == mon);
+            if bare && self.locked.is_none() {
+                let t = self.target();
+                self.update(Mode::Idle, t);
+                return false;
+            }
+        }
+        self.mouse_up(p);
+        self.mode == Mode::Selected
+    }
+
     fn nudge(&mut self, dx: i32, dy: i32, grow: bool) {
         let (Mode::Selected, Some(s)) = (self.mode, self.scene.sel) else { return };
         let all = self.shot.bounds();
@@ -789,7 +810,7 @@ impl Overlay {
             Key::Char('z') if cmd && shift => self.redo(),
             Key::Char('z') if cmd => self.undo(),
             Key::Char('y') if cmd => self.redo(),
-            Key::Return => return Outcome::Finish(Action::Copy),
+            Key::Return => return Outcome::Finish(if self.pin { Action::Pin } else { Action::Copy }),
             Key::Char('c') if cmd => return Outcome::Finish(Action::Copy),
             Key::Char('t') => return Outcome::Finish(Action::Pin),
             Key::Char('s') => return Outcome::Finish(Action::Save),
@@ -799,7 +820,12 @@ impl Overlay {
                     return Outcome::CopyText(format!("#{c:06X}"));
                 }
             }
-            Key::Char('a') if cmd => self.update(Mode::Selected, Some(self.monitor(self.cursor))),
+            Key::Char('a') if cmd => {
+                self.update(Mode::Selected, Some(self.monitor(self.cursor)));
+                if self.pin {
+                    return Outcome::Finish(Action::Pin);
+                }
+            }
             Key::Left => self.nudge(-1, 0, shift),
             Key::Right => self.nudge(1, 0, shift),
             Key::Up => self.nudge(0, -1, shift),
@@ -985,9 +1011,29 @@ pub fn hover(shot: Dib, mon: &[R], desktop: &screen::Desktop, show: impl FnOnce(
     show(&mut o);
     o.mouse_down((1300, 730));
     o.mouse_up((1300, 730));
-    if o.mode != Mode::Selected || o.scene.sel != Some(button) {
+    if o.mode != Mode::Selected || o.scene.sel != Some(button) || o.scene.bar.is_none() {
         bad.push("click");
     }
+    // The same when snipping only to pin.
+    o.pin = true;
+    let click = |o: &mut Overlay, a: (i32, i32), b: (i32, i32)| {
+        o.update(Mode::Idle, None);
+        o.mouse_move(a);
+        o.mouse_down(a);
+        o.mouse_move(b);
+        (o.release_to_pin(b), o.scene.sel, o.scene.bar.is_some())
+    };
+    if click(&mut o, (100, 100), (100, 100)).0 || o.mode != Mode::Idle {
+        bad.push("a click on the desktop pins nothing");
+    }
+    if click(&mut o, (1300, 730), (1300, 730)) != (true, Some(button), false) {
+        bad.push("a click pins the box");
+    }
+    if click(&mut o, (100, 100), (400, 300)) != (true, Some(R::new(100, 100, 401, 301)), false) {
+        bad.push("a drag pins the area");
+    }
+    o.pin = false;
+    o.update(Mode::Selected, Some(button));
     o.mouse_down((100, 100));
     o.mouse_move((400, 300));
     o.mouse_up((400, 300));

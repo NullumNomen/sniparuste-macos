@@ -25,6 +25,8 @@ const KEEP_COUNT: usize = 10;
 const KEEP_PIXELS: i64 = 48_000_000;
 /// Width of the glow in points.
 const GLOW: i32 = 9;
+/// Color and width of the border that points out a pin.
+const FLASH: (u32, f64) = (0xFF6A13, 4.0);
 
 struct Pin {
     img: Dib,
@@ -39,6 +41,10 @@ struct Pin {
     border: Retained<CALayer>,
     glow: Retained<Panel>,
     ring: Retained<CALayer>,
+    /// `export::clipboard_number` when this picture was on the clipboard.
+    clip: Option<isize>,
+    /// Color changes left while the pin is pointed out.
+    flash: u8,
 }
 
 impl Pin {
@@ -92,9 +98,36 @@ impl Pin {
             let filter = unsafe { if enlarged >= 2.0 { kCAFilterNearest } else { kCAFilterLinear } };
             self.picture.setMagnificationFilter(filter);
             place(&self.picture, Some(all));
-            place(&self.border, Some(all).filter(|_| app::config().pin_border));
+            self.draw_border();
         });
         self.sync_glow();
+    }
+
+    fn draw_border(&self) {
+        let flash = self.flash % 2 == 1;
+        let (rgb, width) = if flash { FLASH } else { (ACCENT, 1.0) };
+        let all = CGRect::new(CGPoint::ZERO, self.size());
+        at_once(|| {
+            self.border.setBorderColor(Some(&color(rgb, 1.0)));
+            self.border.setBorderWidth(width);
+            place(&self.border, Some(all).filter(|_| flash || app::config().pin_border));
+        });
+    }
+
+    /// Moves the pin back if it is on no screen.
+    fn rescue(&self) {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let area = |r: CGRect| {
+            let n = |v: f64| v.round() as i32;
+            R::new(n(r.origin.x), n(r.origin.y), n(r.origin.x + r.size.width), n(r.origin.y + r.size.height))
+        };
+        let screens = NSScreen::screens(mtm);
+        let Some(main) = screens.firstObject() else { return };
+        let r = area(self.frame());
+        if screens.iter().all(|s| area(flip(s.frame())).intersect(&r).is_empty()) {
+            let n = r.shift_into(&area(flip(main.visibleFrame())));
+            self.place(CGPoint::new(n.l as f64, n.t as f64));
+        }
     }
 
     fn sync_glow(&self) {
@@ -187,7 +220,7 @@ fn draw_glow() -> Option<Dib> {
     Some(img)
 }
 
-fn show(img: Dib, state: State) -> bool {
+fn show(img: Dib, state: State) -> Id {
     let mtm = MainThreadMarker::new().expect("main thread");
     let at = CGPoint::new(state.x, state.y);
     let start = CGRect::new(at, CGSize::new(1.0, 1.0));
@@ -210,8 +243,6 @@ fn show(img: Dib, state: State) -> bool {
     // Smooth when made smaller, however much.
     picture.setMinificationFilter(unsafe { kCAFilterTrilinear });
     let border = add(&root);
-    border.setBorderColor(Some(&color(ACCENT, 1.0)));
-    border.setBorderWidth(1.0);
 
     let back = NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, start.size));
     let root = host(&back);
@@ -224,7 +255,8 @@ fn show(img: Dib, state: State) -> bool {
         let (n, d) = ((4 * GLOW + 1) as f64, (2 * GLOW) as f64);
         ring.setContentsCenter(CGRect::new(CGPoint::new(d / n, d / n), CGSize::new(1.0 / n, 1.0 / n)));
     }
-    let mut pin = Pin { img, fx: None, zoom: state.scale, state, panel, picture, border, glow, ring };
+    let mut pin = Pin { img, fx: None, zoom: state.scale, state, panel, picture, border, glow, ring, clip: None, flash: 0 };
+    let id = pin.panel.windowNumber();
     pin.rebuild_fx();
     pin.apply_level();
     pin.apply_alpha();
@@ -233,11 +265,11 @@ fn show(img: Dib, state: State) -> bool {
     pin.sync_glow();
     PINS.with_borrow_mut(|p| p.push(pin));
     session::changed();
-    true
+    id
 }
 
 /// Shows `img` with its top left corner at `at`, in points.
-pub fn create(img: Dib, at: CGPoint) {
+pub fn create(img: Dib, at: CGPoint) -> Id {
     let density = img.density;
     show(img, State {
         image: session::new_id(),
@@ -249,21 +281,69 @@ pub fn create(img: Dib, at: CGPoint) {
         topmost: true,
         gray: false,
         invert: false,
+    })
+}
+
+/// Pins a picture from the clipboard, unless it is on screen already.
+pub fn from_clipboard(img: Dib, at: CGPoint, number: isize) {
+    let same = |d: &Dib| {
+        // The highest byte has no meaning.
+        (d.w, d.h) == (img.w, img.h) && d.pixels().iter().zip(img.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0)
+    };
+    let id = match find(|p| same(&p.img) || p.fx.as_ref().is_some_and(same)) {
+        Some(id) => {
+            point_out(id);
+            id
+        }
+        None => create(img, at),
+    };
+    with(id, |p| p.clip = Some(number));
+}
+
+/// Shows which pin has the content of the clipboard, if that is known without
+/// looking at it. This also finds pins that were turned since.
+pub fn point_out_number(number: isize) -> bool {
+    find(|p| p.clip == Some(number)).map(point_out).is_some()
+}
+
+fn find(f: impl Fn(&Pin) -> bool) -> Option<Id> {
+    PINS.with_borrow(|p| p.iter().find(|p| f(p)).map(|p| p.panel.windowNumber()))
+}
+
+/// Brings a pin to the front, also a hidden one, and lets its border blink.
+fn point_out(id: Id) {
+    let blinking = with(id, |p| {
+        p.rescue();
+        p.panel.orderFrontRegardless();
+        p.sync_glow();
+        std::mem::replace(&mut p.flash, 6) > 0
     });
+    if blinking == Some(false) {
+        blink(id);
+    }
+}
+
+fn blink(id: Id) {
+    let left = with(id, |p| {
+        p.flash = p.flash.saturating_sub(1);
+        p.draw_border();
+        p.flash
+    });
+    if left.is_some_and(|n| n > 0) {
+        app::after(0.13, move || blink(id));
+    }
 }
 
 /// Shows a pin saved in an earlier run.
-pub fn revive(img: Dib, mut s: State) -> bool {
+pub fn revive(img: Dib, mut s: State) {
     s.scale = if s.scale.is_finite() { s.scale.clamp(0.001, 8.0) } else { 1.0 };
     s.density = s.density.clamp(1, 2);
     s.alpha = s.alpha.max(40);
     if !s.x.is_finite() || !s.y.is_finite() {
         (s.x, s.y) = (0.0, 0.0);
     }
-    show(img, s) && {
-        rescue_all();
-        true
-    }
+    show(img, s);
+    rescue_all();
 }
 
 fn remove(id: Id) -> Option<Pin> {
@@ -310,7 +390,7 @@ pub fn close_all() {
 /// Brings back the most recently closed pin.
 pub fn restore() -> bool {
     match CLOSED.with_borrow_mut(|c| c.pop()) {
-        Some((c, state)) => c.take().is_some_and(|img| revive(img, state)),
+        Some((c, state)) => c.take().map(|img| revive(img, state)).is_some(),
         None => false,
     }
 }
@@ -358,23 +438,7 @@ pub fn apply_config() {
 
 /// Screens come and go; keep pins reachable.
 pub fn rescue_all() {
-    let mtm = MainThreadMarker::new().expect("main thread");
-    let area = |r: CGRect| {
-        let n = |v: f64| v.round() as i32;
-        R::new(n(r.origin.x), n(r.origin.y), n(r.origin.x + r.size.width), n(r.origin.y + r.size.height))
-    };
-    let screens = NSScreen::screens(mtm);
-    let Some(main) = screens.firstObject() else { return };
-    let work = area(flip(main.visibleFrame()));
-    PINS.with_borrow(|pins| {
-        for p in pins {
-            let r = area(p.frame());
-            if screens.iter().all(|s| area(flip(s.frame())).intersect(&r).is_empty()) {
-                let n = r.shift_into(&work);
-                p.place(CGPoint::new(n.l as f64, n.t as f64));
-            }
-        }
-    });
+    PINS.with_borrow(|p| p.iter().for_each(Pin::rescue));
 }
 
 /// Zooms by `factor`, or to the original size, keeping the point under the
@@ -421,10 +485,22 @@ const INVERT: isize = 15;
 /// Plugins follow from here.
 const PLUGIN: isize = 100;
 
+/// Puts the picture on the clipboard.
+pub fn copy(id: Id) {
+    command(id, COPY);
+}
+
 fn command(id: Id, what: isize) {
     match what {
         COPY => {
-            if with(id, |p| export::copy_image(p.source())) == Some(false) {
+            let copied = with(id, |p| {
+                let ok = export::copy_image(p.source());
+                if ok {
+                    p.clip = Some(export::clipboard_number());
+                }
+                ok
+            });
+            if copied == Some(false) {
                 app::notify(tr("复制失败", "Could not copy"), tr("无法写入剪贴板。", "The clipboard could not be written."));
             }
         }
@@ -630,8 +706,8 @@ pub fn exercise(img: Dib, at: CGPoint) -> String {
             bad.push(name.into());
         }
     };
-    create(img, at);
-    let id = *all().last().expect("a pin");
+    let density = img.density;
+    let id = create(img, at);
     let size = |id| with(id, |p| (p.frame().size.width, p.frame().size.height)).unwrap_or_default();
     let pixels = |id| with(id, |p| p.source().pixels().to_vec()).unwrap_or_default();
     let first = pixels(id);
@@ -665,8 +741,33 @@ pub fn exercise(img: Dib, at: CGPoint) -> String {
     check("hidden", with(id, |p| p.panel.isVisible() || p.glow.isVisible()) == Some(false));
     toggle_all();
     check("shown again", with(id, |p| p.panel.isVisible() && p.glow.isVisible()) == Some(true));
+    // The same picture again, copied anew each time.
+    zoom(id, None);
+    let again = |change: u32, number: isize| {
+        let mut d = Dib::new(w as i32 * density, h as i32 * density).expect("picture");
+        d.density = density;
+        d.pixels_mut().copy_from_slice(&first);
+        d.pixels_mut()[0] ^= change;
+        from_clipboard(d, at, number);
+        all().len()
+    };
+    let count = all().len();
+    toggle_all();
+    with(id, |p| p.place(CGPoint::new(-9000.0, -9000.0)));
+    check("same picture is not pinned twice", again(0xFF00_0000, -5) == count);
+    check("pointed out", with(id, |p| p.panel.isVisible() && p.frame().origin.x >= 0.0 && p.flash == 5) == Some(true));
+    check("known by its number", point_out_number(-5) && !point_out_number(-6));
+    command(id, RIGHT);
+    check("also when turned", point_out_number(-5));
+    check("other picture is pinned", again(1, -7) == count + 1);
+    remove(*all().last().expect("a pin"));
+    command(id, LEFT);
+    command(id, COPY);
+    check("known after copying it", point_out_number(export::clipboard_number()));
+    zoom(id, Some(0.5));
     let saved = states().pop();
     command(id, CLOSE);
+    check("closed ones do not count", !point_out_number(-5));
     check("closed", with(id, |_| ()).is_none());
     check("restore", restore());
     let id = *all().last().expect("a pin");

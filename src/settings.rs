@@ -13,13 +13,13 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::path::Path;
 
 const WIDTH: f64 = 460.0;
-const HEIGHT: f64 = 492.0;
+const HEIGHT: f64 = 526.0;
 
 /// The controls that hold the settings.
 struct Form {
     window: Retained<NSWindow>,
-    snip: Retained<HotkeyButton>,
-    pin: Retained<HotkeyButton>,
+    /// In the order of `Config::hotkeys`.
+    hotkeys: [Retained<HotkeyButton>; 3],
     super_key: Retained<NSPopUpButton>,
     snap: Retained<NSButton>,
     dim: Retained<NSButton>,
@@ -64,12 +64,15 @@ define_class!(
             }
             self.ivars().recording.set(true);
             self.setTitle(&NSString::from_str(tr("请按下新的热键...", "Press the new hotkey...")));
-            self.say("");
+            self.say(tr("按 ⌫ 清除", "⌫ clears it"));
         }
 
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
-            self.stop();
+            if self.ivars().recording.get() {
+                self.stop();
+                refresh();
+            }
             true
         }
 
@@ -113,7 +116,8 @@ impl HotkeyButton {
 
     fn stop(&self) {
         self.ivars().recording.set(false);
-        self.setTitle(&NSString::from_str(&hotkey::symbols(&self.ivars().value.borrow())));
+        let s = hotkey::symbols(&self.ivars().value.borrow());
+        self.setTitle(&NSString::from_str(if s.is_empty() { tr("无", "None") } else { &s }));
     }
 
     /// Takes a pressed combination, with a remark on whether it works.
@@ -128,25 +132,44 @@ impl HotkeyButton {
         let mods: u32 = mods.iter().filter(|m| f.contains(m.1)).map(|m| m.0).sum();
         let code = e.keyCode() as u32;
         if code == 53 && mods == 0 {
-            self.say("");
-            return self.stop(); // Esc: leave it as it was
+            self.stop(); // Esc: leave it as it was
+            return refresh();
         }
         // A key needed for typing must not be taken from every other program.
         let safe = mods & !hotkey::SHIFT != 0 || hotkey::works_alone(code);
-        let remark = match hotkey::name(mods, code) {
-            None => tr("这个键不支持", "This key can't be used"),
-            Some(_) if !safe => tr("请加上 ⌃、⌥ 或 ⌘", "Add ⌃, ⌥ or ⌘"),
-            Some(s) => {
-                self.ivars().value.replace(s);
-                self.stop();
-                if hotkey::is_free(mods, code) {
-                    tr("✓ 可用", "✓ Available")
-                } else {
-                    tr("✗ 已被其他程序占用", "✗ Used by another app")
-                }
-            }
+        let new = match hotkey::name(mods, code) {
+            _ if code == 51 && mods == 0 => String::new(), // Backspace
+            None => return self.say(tr("这个键不支持", "This key can't be used")),
+            Some(_) if !safe => return self.say(tr("请加上 ⌃、⌥ 或 ⌘", "Add ⌃, ⌥ or ⌘")),
+            Some(s) => s,
         };
-        self.say(remark);
+        self.ivars().value.replace(new);
+        self.stop();
+        refresh();
+    }
+}
+
+/// Says beside each hotkey whether it works. When the window is `new`, those
+/// that do get a hint on how to change them instead.
+fn remarks(f: &Form, new: bool) {
+    let keys = f.hotkeys.each_ref().map(|b| hotkey::parse(&b.ivars().value.borrow()));
+    let names = app::config().hotkeys().map(|k| k.0);
+    for (i, b) in f.hotkeys.iter().enumerate() {
+        let same = (0..3).find(|&n| n != i && keys[i].is_some() && keys[n] == keys[i]);
+        b.say(&match (keys[i], same) {
+            (_, Some(n)) => trf!("✗ 与“{}”冲突", "✗ Same as “{}”", names[n]),
+            (Some((m, k)), _) if !hotkey::is_free(m, k) => tr("✗ 已被系统或其他程序占用", "✗ Used by macOS or an app").into(),
+            _ if new => tr("点击后按下新的组合键", "Click, then press keys").into(),
+            (Some(_), _) => tr("✓ 可用", "✓ Available").into(),
+            _ => tr("未设置", "Not set").into(),
+        });
+    }
+}
+
+fn refresh() {
+    let c = OPEN.with(|o| o.try_borrow().ok().and_then(|o| o.clone()));
+    if let Some(f) = c.as_ref().and_then(|c| c.ivars().get()) {
+        remarks(f, false);
     }
 }
 
@@ -250,7 +273,7 @@ fn form(c: &Controller) -> Form {
     };
     let hot = |s: &str, value: &str, y: f64| {
         label(s, 20.0, y + 5.0, 84.0);
-        let b = HotkeyButton::new(mtm, value, faint(tr("点击后按下新的组合键", "Click, then press keys"), y + 5.0));
+        let b = HotkeyButton::new(mtm, value, faint("", y + 5.0));
         put(&b, 104.0, y, 166.0, 28.0);
         b
     };
@@ -268,38 +291,41 @@ fn form(c: &Controller) -> Form {
         b
     };
 
-    let snip = hot(tr("截图热键", "Snip hotkey"), &cfg.snip_hotkey, 18.0);
-    let pin = hot(tr("贴图热键", "Pin hotkey"), &cfg.pin_hotkey, 52.0);
-    label(tr("拖动贴图", "Drag to pin"), 20.0, 91.0, 84.0);
+    let mut y = 18.0 - 34.0;
+    let hotkeys = cfg.hotkeys().map(|(name, value)| {
+        y += 34.0;
+        hot(name, value, y)
+    });
+    label(tr("拖动贴图", "Drag to pin"), 20.0, 125.0, 84.0);
     let names = Super::ALL.map(|k| k.0.name());
-    let super_key = list(&names, Super::ALL.iter().position(|k| k.0 == cfg.super_key).unwrap_or(0), 86.0);
+    let super_key = list(&names, Super::ALL.iter().position(|k| k.0 == cfg.super_key).unwrap_or(0), 120.0);
     faint(
         if superkey::allowed() {
             tr("按住拖出范围，松开即贴", "Hold, drag, release to pin")
         } else {
             tr("需要“辅助功能”权限", "Needs Accessibility")
         },
-        91.0,
+        125.0,
     );
-    let snap = check(tr("截图时自动识别窗口和边框（滚轮切换范围）", "Detect windows and boxes (scroll for larger areas)"), cfg.snap, 130.0);
-    let dim = check(tr("截图时让选区外变暗", "Dim the screen outside the selection"), cfg.dim == Dim::Always, 156.0);
-    let border = check(tr("贴图显示细边框", "Show a thin border around pins"), cfg.pin_border, 182.0);
-    let shadow = check(tr("贴图显示发光阴影", "Show a glow around pins"), cfg.pin_shadow, 208.0);
-    let restore = check(tr("启动时恢复上次的贴图（图片会存在本机）", "Restore pins on startup (stores them on this Mac)"), cfg.restore_pins, 234.0);
-    let start = check(tr("登录时自动启动", "Start at login"), autostart::is_on(), 260.0);
-    label(tr("保存目录（留空则存到“图片/Sniparuste”）", "Save folder (leave empty for Pictures/Sniparuste)"), 20.0, 298.0, WIDTH - 40.0);
+    let snap = check(tr("截图时自动识别窗口和边框（滚轮切换范围）", "Detect windows and boxes (scroll for larger areas)"), cfg.snap, 164.0);
+    let dim = check(tr("截图时让选区外变暗", "Dim the screen outside the selection"), cfg.dim == Dim::Always, 190.0);
+    let border = check(tr("贴图显示细边框", "Show a thin border around pins"), cfg.pin_border, 216.0);
+    let shadow = check(tr("贴图显示发光阴影", "Show a glow around pins"), cfg.pin_shadow, 242.0);
+    let restore = check(tr("启动时恢复上次的贴图（图片会存在本机）", "Restore pins on startup (stores them on this Mac)"), cfg.restore_pins, 268.0);
+    let start = check(tr("登录时自动启动", "Start at login"), autostart::is_on(), 294.0);
+    label(tr("保存目录（留空则存到“图片/Sniparuste”）", "Save folder (leave empty for Pictures/Sniparuste)"), 20.0, 332.0, WIDTH - 40.0);
     let dir = NSTextField::textFieldWithString(&text(&cfg.save_dir), mtm);
-    put(&dir, 20.0, 322.0, 324.0, 24.0);
-    button(tr("浏览...", "Browse..."), sel!(browse:), 350.0, 319.0, 94.0);
-    label(tr("界面语言", "Language"), 20.0, 363.0, 84.0);
+    put(&dir, 20.0, 356.0, 324.0, 24.0);
+    button(tr("浏览...", "Browse..."), sel!(browse:), 350.0, 353.0, 94.0);
+    label(tr("界面语言", "Language"), 20.0, 397.0, 84.0);
     let names = Language::ALL.map(|l| l.2);
-    let language = list(&names, Language::ALL.iter().position(|l| l.0 == cfg.language).unwrap_or(0), 358.0);
-    label(tr("插件", "Plugins"), 20.0, 399.0, 84.0);
-    button(tr("管理插件...", "Manage plugins..."), sel!(plugins:), 104.0, 393.0, 166.0);
-    let plugins = faint(&plugin_count(), 399.0);
-    button(tr("取消", "Cancel"), sel!(cancel:), 252.0, 446.0, 92.0).setKeyEquivalent(&text("\u{1b}"));
-    button(tr("保存", "Save"), sel!(save:), 350.0, 446.0, 92.0).setKeyEquivalent(&text("\r"));
-    Form { window, snip, pin, super_key, snap, dim, border, shadow, restore, autostart: start, dir, language, plugins }
+    let language = list(&names, Language::ALL.iter().position(|l| l.0 == cfg.language).unwrap_or(0), 392.0);
+    label(tr("插件", "Plugins"), 20.0, 433.0, 84.0);
+    button(tr("管理插件...", "Manage plugins..."), sel!(plugins:), 104.0, 427.0, 166.0);
+    let plugins = faint(&plugin_count(), 433.0);
+    button(tr("取消", "Cancel"), sel!(cancel:), 252.0, 480.0, 92.0).setKeyEquivalent(&text("\u{1b}"));
+    button(tr("保存", "Save"), sel!(save:), 350.0, 480.0, 92.0).setKeyEquivalent(&text("\r"));
+    Form { window, hotkeys, super_key, snap, dim, border, shadow, restore, autostart: start, dir, language, plugins }
 }
 
 fn plugin_count() -> String {
@@ -337,6 +363,7 @@ pub fn open() {
         let f = form(&c);
         f.window.setDelegate(Some(ProtocolObject::from_ref(&*c)));
         f.window.center();
+        remarks(&f, true);
         let _ = c.ivars().set(f);
         OPEN.set(Some(c));
     }
@@ -365,9 +392,11 @@ fn save(f: &Form) {
     let chosen = |p: &NSPopUpButton| p.indexOfSelectedItem().max(0) as usize;
     let dir = f.dir.stringValue().to_string();
     let dir = dir.trim().trim_matches('"');
+    let [snip_hotkey, snip_pin_hotkey, pin_hotkey] = f.hotkeys.each_ref().map(|b| b.ivars().value.borrow().clone());
     let c = Config {
-        snip_hotkey: f.snip.ivars().value.borrow().clone(),
-        pin_hotkey: f.pin.ivars().value.borrow().clone(),
+        snip_hotkey,
+        snip_pin_hotkey,
+        pin_hotkey,
         super_key: Super::ALL.get(chosen(&f.super_key)).map_or(Super::Off, |k| k.0),
         snap: on(&f.snap),
         dim: if on(&f.dim) { Dim::Always } else { Dim::Never },
@@ -384,16 +413,16 @@ fn save(f: &Form) {
     if !c.save_dir.is_empty() && !Path::new(&c.save_dir).is_absolute() {
         return warn(tr("保存目录要写完整路径，例如 /Users/me/截图。", "Enter the full path of the save folder, for example /Users/me/Screenshots."));
     }
-    if c.snip_hotkey == c.pin_hotkey {
-        return warn(tr("两个热键不能相同。", "The two hotkeys must be different."));
+    if let Some(s) = c.clash() {
+        return warn(&s);
     }
-    let taken = hotkey::set(&[&c.snip_hotkey, &c.pin_hotkey]);
+    let taken = app::try_hotkeys(&c);
     hotkey::clear();
-    if !taken.is_empty() {
+    if let Some(t) = taken {
         return warn(&trf!(
-            "热键 {} 已被其他程序占用，请换一个，或先退出占用它的程序。",
-            "Already used by another program: {}. Choose another hotkey, or quit that program first.",
-            taken.join(tr("、", ", "))
+            "热键已被系统或其他程序占用：{}。请换一个，或先停用占用它的那一个。",
+            "Already used by macOS or another program: {}. Choose another hotkey, or turn that one off first.",
+            t
         ));
     }
     if let Err(e) = c.store() {

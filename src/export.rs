@@ -3,21 +3,42 @@
 use crate::canvas::Dib;
 use crate::lang::tr;
 use crate::log;
+use objc2::rc::Retained;
 use objc2::AllocAnyThread;
 use objc2_app_kit::*;
 use objc2_foundation::{NSData, NSString};
+use std::cell::RefCell;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+thread_local! {
+    /// Takes the place of the clipboard in `--selftest`.
+    static STAND_IN: RefCell<Option<Retained<NSPasteboard>>> = const { RefCell::new(None) };
+}
+
+fn clipboard() -> Retained<NSPasteboard> {
+    STAND_IN.with_borrow(|b| b.clone()).unwrap_or_else(NSPasteboard::generalPasteboard)
+}
+
+/// Leaves the user's clipboard alone from now on.
+pub fn use_stand_in() {
+    STAND_IN.set(Some(NSPasteboard::pasteboardWithUniqueName()));
+}
+
+/// Changes whenever something is copied, in any program.
+pub fn clipboard_number() -> isize {
+    clipboard().changeCount()
+}
+
 /// Puts the picture on the clipboard as PNG, which every program on a Mac takes.
 pub fn copy_image(img: &Dib) -> bool {
     let t = Instant::now();
     let mut png = Vec::new();
     let encoded = encode_png(&mut png, img);
-    let board = NSPasteboard::generalPasteboard();
+    let board = clipboard();
     board.clearContents();
     let ok = encoded.is_ok() && board.setData_forType(Some(&NSData::with_bytes(&png)), unsafe { NSPasteboardTypePNG });
     log::write(&format!("copy {}x{} ok={ok} {:.1}ms", img.w, img.h, t.elapsed().as_secs_f64() * 1e3));
@@ -25,14 +46,14 @@ pub fn copy_image(img: &Dib) -> bool {
 }
 
 pub fn copy_text(s: &str) -> bool {
-    let board = NSPasteboard::generalPasteboard();
+    let board = clipboard();
     board.clearContents();
     board.setString_forType(&NSString::from_str(s), unsafe { NSPasteboardTypeString })
 }
 
 /// The picture on the clipboard, also when a picture file was copied.
 pub fn paste_image() -> Option<Dib> {
-    let board = NSPasteboard::generalPasteboard();
+    let board = clipboard();
     let image = NSImage::initWithPasteboard(NSImage::alloc(), &board)?;
     // Of several sizes, as in icons, the largest.
     let rep = image.representations().iter().max_by_key(|r| r.pixelsWide())?;
@@ -51,7 +72,12 @@ pub fn paste_image() -> Option<Dib> {
 }
 
 /// The density is noted as the resolution, so Retina pictures open at their size.
-pub fn encode_png(out: impl Write, img: &Dib) -> Result<(), png::EncodingError> {
+pub fn encode_png(mut out: impl Write, img: &Dib) -> Result<(), png::EncodingError> {
+    encode(&mut out, img)
+}
+
+/// Apart, so that the program holds the PNG library only once.
+fn encode(out: &mut dyn Write, img: &Dib) -> Result<(), png::EncodingError> {
     let mut e = png::Encoder::new(out, img.w as u32, img.h as u32);
     e.set_color(png::ColorType::Rgb);
     e.set_depth(png::BitDepth::Eight);

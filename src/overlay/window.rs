@@ -13,7 +13,7 @@ use objc2::{AllocAnyThread, define_class, msg_send, sel, DefinedClass, MainThrea
 use objc2_app_kit::*;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::*;
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{CALayer, CATransaction};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -255,14 +255,8 @@ impl Overlay {
     }
 }
 
-/// Takes a real screenshot and sends mouse and key events to the real windows,
-/// without touching mouse, keyboard or clipboard; used by `--selftest`.
-pub fn live(wait: impl Fn(f64)) -> (String, Option<Dib>) {
-    let mut bad = Vec::new();
-    let desktop = Desktop::now();
-    let k = desktop.scale;
-    start(true, true, None);
-    let Some(panel) = with(|o| o.view.panes[0].panel.clone()) else { return ("live: no overlay".into(), None) };
+/// Sends a drag to a window, without the mouse.
+fn drag_on(panel: &Panel, a: (f64, f64), b: (f64, f64), wait: &impl Fn(f64)) {
     let (h, number) = (panel.frame().size.height, panel.windowNumber());
     let mouse = |kind, x: f64, y: f64| {
         let e = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
@@ -270,6 +264,32 @@ pub fn live(wait: impl Fn(f64)) -> (String, Option<Dib>) {
         );
         panel.sendEvent(&e.expect("event"));
     };
+    mouse(NSEventType::LeftMouseDown, a.0, a.1);
+    for i in 1..=10 {
+        let at = |a: f64, b: f64| a + (b - a) * i as f64 / 10.0;
+        mouse(NSEventType::LeftMouseDragged, at(a.0, b.0), at(a.1, b.1));
+        wait(0.01);
+    }
+    mouse(NSEventType::LeftMouseUp, b.0, b.1);
+}
+
+/// The whole way of the snip-and-pin hotkey; used by `--selftest`.
+pub fn snip_and_pin(wait: &impl Fn(f64)) {
+    start(true, true, None, true);
+    if let Some(panel) = with(|o| o.view.panes[0].panel.clone()) {
+        drag_on(&panel, (300.0, 200.0), (500.0, 320.0), wait);
+    }
+}
+
+/// Takes a real screenshot and sends mouse and key events to the real windows,
+/// without touching mouse, keyboard or clipboard; used by `--selftest`.
+pub fn live(wait: impl Fn(f64)) -> (String, Option<Dib>) {
+    let mut bad = Vec::new();
+    let desktop = Desktop::now();
+    let k = desktop.scale;
+    start(true, true, None, false);
+    let Some(panel) = with(|o| o.view.panes[0].panel.clone()) else { return ("live: no overlay".into(), None) };
+    let number = panel.windowNumber();
     let key = |typed: &str, code: u16, mods| {
         let s = NSString::from_str(typed);
         let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -277,15 +297,7 @@ pub fn live(wait: impl Fn(f64)) -> (String, Option<Dib>) {
         );
         panel.sendEvent(&e.expect("event"));
     };
-    let drag = |a: (f64, f64), b: (f64, f64)| {
-        mouse(NSEventType::LeftMouseDown, a.0, a.1);
-        for i in 1..=10 {
-            let at = |a: f64, b: f64| a + (b - a) * i as f64 / 10.0;
-            mouse(NSEventType::LeftMouseDragged, at(a.0, b.0), at(a.1, b.1));
-            wait(0.01);
-        }
-        mouse(NSEventType::LeftMouseUp, b.0, b.1);
-    };
+    let drag = |a, b| drag_on(&panel, a, b, &wait);
     let mut check = |name: &'static str, ok: bool| {
         if !ok {
             bad.push(name);
@@ -334,21 +346,42 @@ pub fn live(wait: impl Fn(f64)) -> (String, Option<Dib>) {
     check("place of the pin", at == Some((200.0 + 1.0, 150.0)));
     pin::close_all();
 
-    start(true, false, None);
+    start(true, false, None, false);
     let p = with(|o| o.view.panes[0].panel.clone());
     cancel();
     check("cancel", !is_open() && p.is_some_and(|p| !p.isVisible()));
 
     // The super key: a drag that starts while the picture is being taken.
-    start(true, true, Some(CGPoint::new(300.0, 300.0)));
+    start(true, true, Some(CGPoint::new(300.0, 300.0)), true);
+    let before = export::clipboard_number();
     quick_move(CGPoint::new(350.0, 330.0));
     quick_end(Some(CGPoint::new(400.0, 360.0)));
     let s = pin::states().pop();
+    check("quick pin copies", export::clipboard_number() != before);
     check("quick pin", !is_open() && s.is_some_and(|s| (s.x, s.y) == (300.0, 300.0)));
     pin::close_all();
-    start(true, true, Some(CGPoint::new(300.0, 300.0)));
+    start(true, true, Some(CGPoint::new(300.0, 300.0)), true);
     quick_end(None);
     check("quick pin cancelled", !is_open() && pin::states().is_empty());
+
+    // Snip and pin: letting go pins and copies.
+    let before = export::clipboard_number();
+    snip_and_pin(&wait);
+    let s = pin::states().pop();
+    check("snip and pin", !is_open() && s.is_some_and(|s| (s.x, s.y) == (300.0, 200.0)));
+    let number = export::clipboard_number();
+    check("snip and pin copies", number != before);
+    check("its pin is known", pin::point_out_number(number) && pin::states().len() == 1);
+    pin::close_all();
+    check("closed, so not known", !pin::point_out_number(number));
+    if let Some(img) = export::paste_image() {
+        pin::from_clipboard(img, CGPoint::new(10.0, 10.0), number);
+    }
+    check("pinned again from the clipboard", pin::states().len() == 1);
+    pin::close_all();
+    start(true, true, None, true);
+    cancel();
+    check("snip and pin cancelled", pin::states().is_empty() && export::clipboard_number() == number);
     let result = if bad.is_empty() { "all checks ok".into() } else { format!("FAILED {bad:?}") };
     (format!("live: {result}"), seen)
 }
@@ -368,8 +401,9 @@ pub fn is_open() -> bool {
 }
 
 /// Takes a screenshot and opens the selection on top of it. With `quick` the
-/// button went down there, in points, while the super key was held.
-pub fn start(dim: bool, snap: bool, quick: Option<CGPoint>) {
+/// button went down there, in points, while the super key was held. With `pin`
+/// whatever gets selected is pinned and copied at once.
+pub fn start(dim: bool, snap: bool, quick: Option<CGPoint>, pin: bool) {
     if is_open() {
         return;
     }
@@ -397,6 +431,7 @@ pub fn start(dim: bool, snap: bool, quick: Option<CGPoint>) {
         o.offer(w.iter().map(|w| desktop.area(w)).collect());
     }
     o.quick = quick.is_some();
+    o.pin = pin;
     o.attach(&desktop);
     if o.quick {
         o.mouse_down(o.cursor);
@@ -460,6 +495,7 @@ pub fn cancel() {
 
 fn finish(action: Action) {
     let t = Instant::now();
+    let mut copy = None;
     with(|o| o.commit()); // text still being typed counts too
     if action != Action::Cancel {
         let Some(Some(sel)) = with(|o| o.scene.sel) else { return };
@@ -471,7 +507,8 @@ fn finish(action: Action) {
             // The pin is there before the overlay goes away: no gap, no flash.
             Action::Pin => {
                 let (o, scale) = with(|o| (o.origin, o.shot.density as f64)).unwrap_or(((0, 0), 1.0));
-                pin::create(img, CGPoint::new((r.l + o.0) as f64 / scale, (r.t + o.1) as f64 / scale));
+                let id = pin::create(img, CGPoint::new((r.l + o.0) as f64 / scale, (r.t + o.1) as f64 / scale));
+                copy = with(|o| o.pin).filter(|p| *p).map(|_| id);
                 log::write(&format!("pin {}x{} visible={:.1}ms", r.w(), r.h(), t.elapsed().as_secs_f64() * 1e3));
             }
             Action::Copy => {
@@ -492,6 +529,11 @@ fn finish(action: Action) {
         o.close();
     }
     NSCursor::arrowCursor().set();
+    if let Some(id) = copy {
+        // Copying takes a moment, so what is on screen changes first.
+        CATransaction::flush();
+        pin::copy(id);
+    }
 }
 
 fn show_pointer() {
@@ -618,7 +660,7 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, e: &NSEvent) {
             let p = self.point(e);
-            if e.clickCount() == 2 && with(|o| o.copies_at(p)) == Some(true) {
+            if e.clickCount() == 2 && with(|o| !o.pin && o.copies_at(p)) == Some(true) {
                 return finish(Action::Copy);
             }
             if let Some(Some(a)) = with(|o| if o.quick { None } else { o.mouse_down(p) }) {
@@ -638,7 +680,16 @@ define_class!(
                 }
                 return;
             }
-            with(|o| o.mouse_up(p));
+            let pin = with(|o| {
+                if o.pin {
+                    return o.release_to_pin(p);
+                }
+                o.mouse_up(p);
+                false
+            });
+            if pin == Some(true) {
+                return finish(Action::Pin);
+            }
             self.after_input();
         }
 

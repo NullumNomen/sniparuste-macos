@@ -56,6 +56,7 @@ pub fn run(dir: &str) {
     NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let dir = Path::new(dir);
     let mut out = String::new();
+    export::use_stand_in();
 
     let real = Desktop::now();
     let _ = writeln!(out, "{real:?}");
@@ -76,12 +77,21 @@ pub fn run(dir: &str) {
     }
 
     if screen::allowed() {
-        let (line, seen) = overlay::live(wait);
+        let (line, seen) = objc2::rc::autoreleasepool(|_| overlay::live(wait));
         let _ = writeln!(out, "{line}");
         if let Some(d) = seen {
             picture(dir, "live.png", &d);
         }
         pin::forget();
+        let mut used = Vec::new();
+        for _ in 0..12 {
+            objc2::rc::autoreleasepool(|_| overlay::snip_and_pin(&wait));
+            objc2::rc::autoreleasepool(|_| pin::close_all());
+            pin::forget();
+            wait(0.1);
+            used.push(memory());
+        }
+        let _ = writeln!(out, "memory after each of 12 snips pinned, copied and closed: {used:.0?} MB");
     }
 
     // A Retina screen that is not there; its windows are never shown.

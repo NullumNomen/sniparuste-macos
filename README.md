@@ -47,14 +47,17 @@ Sniparuste from that list and add it again.
 
 ## Shortcuts
 
-Both global hotkeys can be changed in **Settings** from the menu bar icon.
+All global hotkeys can be changed in **Settings** from the menu bar icon. It tells you when two of
+them clash or another program uses one, as far as macOS lets it know. <kbd>⌫</kbd> clears a hotkey
+you don't need.
 
 | Global | |
 | :-- | :-- |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>A</kbd> | Take a screenshot |
-| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>V</kbd> | Pin the image on the clipboard |
-| Hold <kbd>⌥</kbd> and drag | Pin the area (<kbd>Esc</kbd> cancels) |
-| Hold <kbd>⌥</kbd> and click | Pin the window under the cursor |
+| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>S</kbd> | Snip, pin and copy at once: drag an area or click a window |
+| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>V</kbd> | Pin the image on the clipboard. If it is pinned already, that pin blinks |
+| Hold <kbd>⌥</kbd> and drag | Pin and copy the area (<kbd>Esc</kbd> cancels) |
+| Hold <kbd>⌥</kbd> and click | Pin and copy the window under the cursor |
 
 While drag to pin is on, other programs do not get <kbd>⌥</kbd>-drags, such as copying files in
 the Finder. Choose another key in Settings if you need them.

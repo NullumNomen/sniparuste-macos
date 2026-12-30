@@ -48,7 +48,10 @@ impl Super {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    /// Empty hotkeys are not used.
     pub snip_hotkey: String,
+    /// Pins what is selected without asking what to do.
+    pub snip_pin_hotkey: String,
     pub pin_hotkey: String,
     pub super_key: Super,
     pub snap: bool,
@@ -62,10 +65,13 @@ pub struct Config {
     pub language: Language,
 }
 
+const SNIP_PIN: &str = "Ctrl+Option+S";
+
 impl Default for Config {
     fn default() -> Self {
         Config {
             snip_hotkey: "Ctrl+Option+A".into(),
+            snip_pin_hotkey: SNIP_PIN.into(),
             pin_hotkey: "Ctrl+Option+V".into(),
             super_key: Super::DEFAULT,
             snap: true,
@@ -86,6 +92,13 @@ fn parse(text: &str) -> Result<Config, kv::Error> {
     if let Some(s) = kv::parse(text)?.first() {
         s.string("snip_hotkey", &mut c.snip_hotkey)?;
         s.string("pin_hotkey", &mut c.pin_hotkey)?;
+        s.string("snip_pin_hotkey", &mut c.snip_pin_hotkey)?;
+        // Older files do not have this one. Its default must not take a key
+        // that the user has given to something else.
+        let default = hotkey::parse(SNIP_PIN);
+        if !s.has("snip_pin_hotkey") && [&c.snip_hotkey, &c.pin_hotkey].iter().any(|k| hotkey::parse(k) == default) {
+            c.snip_pin_hotkey.clear();
+        }
         s.choice("super_key", &Super::ALL, &mut c.super_key)?;
         s.plain("snap", &mut c.snap)?;
         // "auto" comes from early versions.
@@ -114,6 +127,9 @@ fn render(c: &Config) -> String {
 
 # 截图热键
 snip_hotkey = {}
+
+# 截图并直接贴图的热键，留空表示不用
+snip_pin_hotkey = {}
 
 # 把剪贴板里的图片贴到屏幕上
 pin_hotkey = {}
@@ -148,6 +164,7 @@ plugins_off = {}
 language = "{language}"
 "#,
         q(&c.snip_hotkey),
+        q(&c.snip_pin_hotkey),
         q(&c.pin_hotkey),
         c.snap,
         q(&c.save_dir),
@@ -218,6 +235,29 @@ impl Config {
         std::fs::rename(&tmp, &p)
     }
 
+    /// The global hotkeys with what they do.
+    pub fn hotkeys(&self) -> [(&'static str, &str); 3] {
+        [
+            (tr("截图", "Snip"), &self.snip_hotkey),
+            (tr("截图并贴图", "Snip and pin"), &self.snip_pin_hotkey),
+            (tr("贴图", "Pin"), &self.pin_hotkey),
+        ]
+    }
+
+    /// Names two hotkeys that use the same keys, however they are written.
+    pub fn clash(&self) -> Option<String> {
+        let all = self.hotkeys();
+        let keys = all.map(|k| hotkey::parse(k.1));
+        let (a, b) = [(0, 1), (0, 2), (1, 2)].into_iter().find(|&(a, b)| keys[a].is_some() && keys[a] == keys[b])?;
+        Some(trf!(
+            "“{}”和“{}”的热键都是 {}，请改掉其中一个。",
+            "“{}” and “{}” both use {}. Please change one of them.",
+            all[a].0,
+            all[b].0,
+            hotkey::symbols(all[a].1)
+        ))
+    }
+
     pub fn save_dir(&self) -> PathBuf {
         if self.save_dir.trim().is_empty() {
             home().join("Pictures/Sniparuste")
@@ -235,6 +275,7 @@ mod tests {
     fn rendered_file_reads_back() {
         let odd = Config {
             snip_hotkey: "F1".into(),
+            snip_pin_hotkey: String::new(),
             dim: Dim::Never,
             super_key: Super::Off,
             snap: false,
@@ -251,6 +292,20 @@ mod tests {
         for c in keys.into_iter().chain(languages).chain([Config::default(), odd]) {
             assert_eq!(parse(&render(&c)).unwrap(), c);
         }
+    }
+
+    #[test]
+    fn same_keys_are_found() {
+        assert_eq!(Config::default().clash(), None);
+        let read = |s: &str| {
+            let c = parse(s).unwrap();
+            (c.snip_pin_hotkey.clone(), c.clash().is_some())
+        };
+        assert_eq!(read("snip_hotkey = \"F1\"\npin_hotkey = \"Ctrl+Option+V\""), (SNIP_PIN.into(), false));
+        // An older file that already uses the new default.
+        assert_eq!(read("pin_hotkey = \"option+ctrl+s\""), (String::new(), false));
+        assert_eq!(read("snip_pin_hotkey = \"F3\"\npin_hotkey = \"f3\""), ("F3".into(), true));
+        assert_eq!(read("snip_hotkey = \"\"\nsnip_pin_hotkey = \"\"\npin_hotkey = \"\""), (String::new(), false));
     }
 
     #[test]

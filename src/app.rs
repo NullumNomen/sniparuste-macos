@@ -69,15 +69,24 @@ pub fn wheel(e: &NSEvent) -> i32 {
     }
 }
 
+/// Registers the hotkeys of `c`; what does not work comes back as text.
+pub fn try_hotkeys(c: &Config) -> Option<String> {
+    let all = c.hotkeys();
+    let failed = hotkey::set(&all.map(|k| k.1));
+    let name = |i: &usize| trf!("{}（{}）", "{} ({})", all[*i].0, hotkey::symbols(all[*i].1));
+    (!failed.is_empty()).then(|| failed.iter().map(name).collect::<Vec<_>>().join(tr("、", ", ")))
+}
+
 pub fn resume_hotkeys() {
     let c = config();
-    let failed = hotkey::set(&[&c.snip_hotkey, &c.pin_hotkey]);
-    if !failed.is_empty() {
-        let s = trf!(
-            "热键 {} 无效或已被占用，可在菜单的“设置”里更换。",
+    let failed = try_hotkeys(&c).map(|f| {
+        trf!(
+            "热键无效或已被占用：{}。可在菜单的“设置”里更换。",
             "Invalid or already in use: {}. You can change hotkeys under Settings in the menu.",
-            failed.join(tr("、", ", "))
-        );
+            f
+        )
+    });
+    if let Some(s) = c.clash().or(failed) {
         log::write(&s);
         notify("Sniparuste", &s);
     }
@@ -90,19 +99,23 @@ pub fn apply_config(c: Config) {
     pin::apply_config();
 }
 
-pub fn snip(quick: Option<CGPoint>) {
+pub fn snip(quick: Option<CGPoint>, pin: bool) {
     let c = config();
-    overlay::start(c.dim == Dim::Always, c.snap, quick);
+    overlay::start(c.dim == Dim::Always, c.snap, quick, pin);
 }
 
 fn pin_clipboard() {
     if overlay::is_open() {
         return;
     }
+    let number = export::clipboard_number();
+    if pin::point_out_number(number) {
+        return;
+    }
     match export::paste_image() {
         Some(img) => {
             let p = screen::cursor();
-            pin::create(img, CGPoint::new(p.x.round(), p.y.round()));
+            pin::from_clipboard(img, CGPoint::new(p.x.round(), p.y.round()), number);
         }
         None => notify(tr("没有可贴的图片", "Nothing to pin"), tr("剪贴板里没有图片。", "There is no image on the clipboard.")),
     }
@@ -250,6 +263,7 @@ fn fill_menu(m: &NSMenu, target: &Delegate) {
     }
     for (tag, title, key) in [
         (1, tr("截图", "Take screenshot"), &c.snip_hotkey),
+        (11, tr("截图并贴图", "Snip and pin"), &c.snip_pin_hotkey),
         (2, tr("贴出剪贴板图片", "Pin clipboard image"), &c.pin_hotkey),
         (0, "", &none),
         (3, tr("显示/隐藏全部贴图", "Show/hide all pins"), &none),
@@ -276,7 +290,8 @@ fn fill_menu(m: &NSMenu, target: &Delegate) {
 fn command(id: isize) {
     match id {
         // Give the menu time to fade so it is not in the picture.
-        1 => after(0.2, || snip(None)),
+        1 => after(0.2, || snip(None, false)),
+        11 => after(0.2, || snip(None, true)),
         2 => pin_clipboard(),
         3 => pin::toggle_all(),
         4 => pin::close_all(),
@@ -409,7 +424,13 @@ fn start(d: &Delegate) {
         log::write(&w);
         notify("Sniparuste", &w);
     }
-    hotkey::listen(|n| if n == 0 { snip(None) } else if n == 1 { pin_clipboard() });
+    // In the order of `Config::hotkeys`.
+    hotkey::listen(|n| match n {
+        0 => snip(None, false),
+        1 => snip(None, true),
+        2 => pin_clipboard(),
+        _ => {}
+    });
     resume_hotkeys();
     let c = config();
     superkey::apply(c.super_key.bit());

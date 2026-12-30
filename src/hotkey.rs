@@ -3,7 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::ptr::{null_mut, NonNull};
+use objc2_core_foundation::{CFArray, CFRetained};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
 /// Modifier bits.
 pub const OPTION: u32 = 1;
@@ -92,6 +94,7 @@ extern "C" {
     fn GetEventParameter(event: *mut c_void, name: u32, kind: u32, actual: *mut u32, size: usize, got: *mut usize, out: *mut c_void) -> i32;
     fn RegisterEventHotKey(code: u32, mods: u32, id: HotKeyId, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
     fn UnregisterEventHotKey(key: *mut c_void) -> i32;
+    fn CopySymbolicHotKeys(out: *mut *const CFArray) -> i32;
 }
 
 const fn four(s: &[u8; 4]) -> u32 {
@@ -127,24 +130,52 @@ pub fn listen(f: fn(u32)) {
     }
 }
 
+/// Modifiers as Carbon has them.
+fn carbon(mods: u32) -> u32 {
+    let all = [(COMMAND, 0x100), (SHIFT, 0x200), (OPTION, 0x800), (CONTROL, 0x1000)];
+    all.iter().filter(|m| mods & m.0 != 0).map(|m| m.1).sum()
+}
+
+/// Whether macOS itself uses this key, as it does ⇧⌘4.
+fn is_system(mods: u32, code: u32) -> bool {
+    let mut list = std::ptr::null();
+    if unsafe { CopySymbolicHotKeys(&mut list) } != 0 {
+        return false;
+    }
+    let Some(list) = NonNull::new(list as *mut CFArray) else { return false };
+    let list = unsafe { CFRetained::from_raw(list) };
+    // Arrays and dictionaries are the same thing in Foundation.
+    let list = unsafe { &*(&*list as *const CFArray as *const NSArray<NSDictionary<NSString, NSNumber>>) };
+    let value = |d: &NSDictionary<NSString, NSNumber>, key: &str| d.objectForKey(&NSString::from_str(key)).map_or(0, |n| n.as_u32());
+    let found = list.iter().any(|d| {
+        value(&d, "kHISymbolicHotKeyEnabled") != 0
+            && value(&d, "kHISymbolicHotKeyCode") == code
+            && value(&d, "kHISymbolicHotKeyModifiers") & carbon(15) == carbon(mods)
+    });
+    found
+}
+
 fn register(id: u32, mods: u32, code: u32, options: u32) -> Option<*mut c_void> {
-    let carbon = [(COMMAND, 0x100), (SHIFT, 0x200), (OPTION, 0x800), (CONTROL, 0x1000)];
-    let mods = carbon.iter().filter(|m| mods & m.0 != 0).map(|m| m.1).sum();
+    let mods = carbon(mods);
     let mut key = null_mut();
     let id = HotKeyId { signature: four(b"SnpR"), id };
     let r = unsafe { RegisterEventHotKey(code, mods, id, GetApplicationEventTarget(), options, &mut key) };
     (r == 0).then_some(key)
 }
 
-/// Replaces all hotkeys, numbered from 0, and returns those that did not work.
-pub fn set(keys: &[&str]) -> Vec<String> {
+/// Replaces all hotkeys, numbered from 0; empty ones are left out. Returns the
+/// numbers of those that do not work or that another program uses as well.
+pub fn set(keys: &[&str]) -> Vec<usize> {
     clear();
     let mut failed = Vec::new();
-    for (i, k) in keys.iter().enumerate() {
-        match parse(k).and_then(|(m, c)| register(i as u32, m, c, 0)) {
-            Some(h) => ACTIVE.with_borrow_mut(|a| a.push(h)),
-            None => failed.push(k.to_string()),
+    for (i, k) in keys.iter().enumerate().filter(|k| !k.1.is_empty()) {
+        let key = parse(k);
+        let free = key.is_some_and(|(m, c)| is_free(m, c));
+        let made = key.and_then(|(m, c)| register(i as u32, m, c, 0));
+        if !free || made.is_none() {
+            failed.push(i);
         }
+        ACTIVE.with_borrow_mut(|a| a.extend(made));
     }
     failed
 }
@@ -157,8 +188,11 @@ pub fn clear() {
     }
 }
 
-/// Whether no other program holds this hotkey.
+/// Whether neither macOS nor another program holds this hotkey.
 pub fn is_free(mods: u32, code: u32) -> bool {
+    if is_system(mods, code) {
+        return false;
+    }
     match register(u32::MAX, mods, code, EXCLUSIVE) {
         Some(h) => {
             unsafe {
@@ -187,6 +221,13 @@ mod tests {
         for bad in ["", "Ctrl", "A+B", "F25", "F0", "Ctrl+??", "截图"] {
             assert_eq!(parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn taken_hotkeys_are_seen() {
+        let key = |s: &str| parse(s).unwrap();
+        // On in every new account; the second is not used by anything.
+        assert!(is_system(key("Cmd+Shift+4").0, key("Cmd+Shift+4").1) && !is_system(15, key("F19").1));
     }
 
     #[test]

@@ -9,6 +9,10 @@ pub type Error = String;
 pub struct Section(Vec<(String, String, bool)>);
 
 impl Section {
+    pub fn has(&self, key: &str) -> bool {
+        self.find(key).is_some()
+    }
+
     fn find(&self, key: &str) -> Option<&(String, String, bool)> {
         self.0.iter().find(|v| v.0 == key)
     }
