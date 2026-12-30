@@ -1,6 +1,6 @@
 //! Clipboard access and PNG saving.
 
-use crate::canvas::Dib;
+use crate::canvas::{text_picture, Dib};
 use crate::lang::tr;
 use crate::log;
 use objc2::rc::Retained;
@@ -51,8 +51,26 @@ pub fn copy_text(s: &str) -> bool {
     board.setString_forType(&NSString::from_str(s), unsafe { NSPasteboardTypeString })
 }
 
-/// The picture on the clipboard, also when a picture file was copied.
-pub fn paste_image() -> Option<Dib> {
+/// The picture on the clipboard, or else its text as a picture for a screen of
+/// the given density.
+pub fn paste_image(density: i32) -> Option<Dib> {
+    picture().or_else(|| text_picture(&plain_text()?, density))
+}
+
+fn plain_text() -> Option<String> {
+    let board = clipboard();
+    let types = board.types()?;
+    // Of copied files the text is only the name. Passwords, which password
+    // managers mark, must not end up among the saved pins.
+    let secret = NSString::from_str("org.nspasteboard.ConcealedType");
+    if types.containsObject(unsafe { NSPasteboardTypeFileURL }) || types.containsObject(&secret) {
+        return None;
+    }
+    Some(board.stringForType(unsafe { NSPasteboardTypeString })?.to_string())
+}
+
+/// Also when a picture file was copied.
+fn picture() -> Option<Dib> {
     let board = clipboard();
     let image = NSImage::initWithPasteboard(NSImage::alloc(), &board)?;
     // Of several sizes, as in icons, the largest.

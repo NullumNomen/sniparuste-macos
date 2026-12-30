@@ -108,16 +108,10 @@ fn pin_clipboard() {
     if overlay::is_open() {
         return;
     }
-    let number = export::clipboard_number();
-    if pin::point_out_number(number) {
-        return;
-    }
-    match export::paste_image() {
-        Some(img) => {
-            let p = screen::cursor();
-            pin::from_clipboard(img, CGPoint::new(p.x.round(), p.y.round()), number);
-        }
-        None => notify(tr("没有可贴的图片", "Nothing to pin"), tr("剪贴板里没有图片。", "There is no image on the clipboard.")),
+    let p = screen::cursor();
+    let at = CGPoint::new(p.x.round(), p.y.round());
+    if !pin::paste(export::clipboard_number(), at, || export::paste_image(screen::Desktop::now().density_at(p))) {
+        notify(tr("没有可贴的内容", "Nothing to pin"), tr("剪贴板里没有图片或文字。", "There is no image or text on the clipboard."));
     }
 }
 
@@ -264,7 +258,7 @@ fn fill_menu(m: &NSMenu, target: &Delegate) {
     for (tag, title, key) in [
         (1, tr("截图", "Take screenshot"), &c.snip_hotkey),
         (11, tr("截图并贴图", "Snip and pin"), &c.snip_pin_hotkey),
-        (2, tr("贴出剪贴板图片", "Pin clipboard image"), &c.pin_hotkey),
+        (2, tr("贴出剪贴板内容", "Pin clipboard"), &c.pin_hotkey),
         (0, "", &none),
         (3, tr("显示/隐藏全部贴图", "Show/hide all pins"), &none),
         (4, tr("关闭全部贴图", "Close all pins"), &none),

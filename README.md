@@ -23,7 +23,7 @@ It is new: so far it has run on one Mac, with macOS 27 and a single display that
 - 🧲 **Snap** – windows, panels, buttons and anything else that looks like a box light up under the cursor. Click to take one, scroll for a larger or smaller one.
 - ⚡ **Drag to pin** – hold <kbd>⌥</kbd> and drag to pin an area at once, or click to pin a whole window. <kbd>⌃</kbd> and <kbd>⌘</kbd> work too, or turn it off.
 - 📌 **Pin** – float any snip above other windows. Zoom, fade, rotate, flip, invert.
-- ✏️ **Annotate** – shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
+- ✏️ **Annotate** – snips, and pins too with <kbd>Space</kbd>: shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
 - 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
 - ↩️ **Restore** – pins return after a restart, right where they were. Closed one by mistake? Bring it back from the menu.
 - 🧩 **Plugins** – add text recognition only if you want it. See [Plugins](#plugins).
@@ -55,7 +55,7 @@ you don't need.
 | :-- | :-- |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>A</kbd> | Take a screenshot |
 | <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>S</kbd> | Snip, pin and copy at once: drag an area or click a window |
-| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>V</kbd> | Pin the image on the clipboard. If it is pinned already, that pin blinks |
+| <kbd>⌃</kbd> <kbd>⌥</kbd> <kbd>V</kbd> | Pin the image or text on the clipboard. Press again to bring back closed pins, last one first; when there are none left, the pin blinks |
 | Hold <kbd>⌥</kbd> and drag | Pin and copy the area (<kbd>Esc</kbd> cancels) |
 | Hold <kbd>⌥</kbd> and click | Pin and copy the window under the cursor |
 
@@ -86,6 +86,7 @@ the Finder. Choose another key in Settings if you need them.
 
 | Input | Action |
 | :-- | :-- |
+| <kbd>Space</kbd> | Annotate. <kbd>Space</kbd>, right-click or a click beside the pin keeps the drawing, <kbd>Esc</kbd> discards it |
 | Drag | Move |
 | Scroll or pinch | Zoom |
 | <kbd>⌘</kbd> or <kbd>⌃</kbd> + scroll | Change opacity |

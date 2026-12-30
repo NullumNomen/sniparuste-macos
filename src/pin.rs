@@ -8,10 +8,11 @@ use crate::geom::R;
 use crate::lang::tr;
 use crate::layers::{add, at_once, color, place, set_image, set_picture};
 use crate::panel::Panel;
-use crate::screen::{cursor, flip};
+use crate::screen::{cursor, flip, Desktop};
 use crate::session::{self, State};
-use crate::toolbar::ACCENT;
-use crate::{app, export, plugin};
+use crate::toolbar::{Action, ACCENT};
+use crate::annot::{Kind, Shape};
+use crate::{app, export, overlay, plugin};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
@@ -184,7 +185,7 @@ impl Pin {
 
 thread_local! {
     static PINS: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
-    static CLOSED: RefCell<Vec<(Closed, State)>> = const { RefCell::new(Vec::new()) };
+    static CLOSED: RefCell<Vec<(Closed, State, Option<isize>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The number that names a pin's window.
@@ -284,20 +285,92 @@ pub fn create(img: Dib, at: CGPoint) -> Id {
     })
 }
 
-/// Pins a picture from the clipboard, unless it is on screen already.
-pub fn from_clipboard(img: Dib, at: CGPoint, number: isize) {
+/// The pin hotkey: pins what is on the clipboard, which `read` gets. If that
+/// has been pinned before, brings back closed pins, the last one first, and
+/// once there are none points out the pin. False if there is nothing to show.
+pub fn paste(number: isize, at: CGPoint, read: impl FnOnce() -> Option<Dib>) -> bool {
+    let known = find(|p| p.clip == Some(number)).is_some() || CLOSED.with_borrow(|c| c.iter().any(|c| c.2 == Some(number)));
+    if let Some(img) = if known { None } else { read() } {
+        let twin = find_picture(&img);
+        let id = twin.unwrap_or_else(|| {
+            let pt = |v: i32| v as f64 / img.density as f64;
+            let at = fit(at, CGSize::new(pt(img.w), pt(img.h)));
+            create(img, at)
+        });
+        with(id, |p| p.clip = Some(number));
+        if twin.is_none() {
+            return true;
+        }
+    }
+    restore_other() || point_out_number(number)
+}
+
+/// Moves what would reach beyond the screen `at` is on back onto it. Of what is
+/// too large the top left corner stays visible.
+fn fit(at: CGPoint, size: CGSize) -> CGPoint {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let has = |r: &CGRect| {
+        (r.origin.x..r.origin.x + r.size.width).contains(&at.x) && (r.origin.y..r.origin.y + r.size.height).contains(&at.y)
+    };
+    let screens = NSScreen::screens(mtm);
+    let Some(s) = screens.iter().find(|s| has(&flip(s.frame()))).or_else(|| screens.firstObject()) else { return at };
+    let v = flip(s.visibleFrame());
+    let axis = |at: f64, size: f64, from: f64, room: f64| at.min(from + room - size).max(from);
+    CGPoint::new(axis(at.x, size.width, v.origin.x, v.size.width), axis(at.y, size.height, v.origin.y, v.size.height))
+}
+
+/// A pin with this very picture.
+fn find_picture(img: &Dib) -> Option<Id> {
     let same = |d: &Dib| {
         // The highest byte has no meaning.
         (d.w, d.h) == (img.w, img.h) && d.pixels().iter().zip(img.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0)
     };
-    let id = match find(|p| same(&p.img) || p.fx.as_ref().is_some_and(same)) {
-        Some(id) => {
-            point_out(id);
-            id
+    find(|p| same(&p.img) || p.fx.as_ref().is_some_and(same))
+}
+
+/// A pin as it is on screen, opaque and in pixels, and where.
+pub fn on_screen(id: Id, desktop: &Desktop) -> Option<(Dib, R)> {
+    with(id, |p| {
+        let r = desktop.area(&p.frame());
+        let (w, h) = (r.w().max(1), r.h().max(1));
+        Some((p.source().scaled(w, h, w >= 2 * p.img.w)?, r))
+    })?
+}
+
+/// Draws into the picture of a pin what was drawn while it was `shown` pixels
+/// wide. False if there is not enough memory.
+pub fn draw_on(id: Id, shapes: &[Shape], shown: i32) -> bool {
+    let done = with(id, |p| {
+        // Else the effects would change the colors of the drawing too.
+        let Some(mut d) = p.source().copy() else { return false };
+        let (all, k) = (d.bounds(), d.w as f32 / shown as f32);
+        for s in shapes {
+            s.scaled(k).draw(&mut d, p.source(), &all);
         }
-        None => create(img, at),
-    };
-    with(id, |p| p.clip = Some(number));
+        p.img = d;
+        (p.state.gray, p.state.invert) = (false, false);
+        p.state.image = session::new_id();
+        p.rebuild_fx();
+        true
+    });
+    session::changed();
+    done != Some(false)
+}
+
+/// What a button of the toolbar means for a pin.
+pub fn act(id: Id, action: Action) {
+    with(id, |p| p.panel.makeKeyWindow());
+    match action {
+        Action::Copy => command(id, COPY),
+        Action::Save => command(id, SAVE),
+        Action::Run(i) => command(id, PLUGIN + i as isize),
+        Action::Pin | Action::Cancel => {}
+    }
+}
+
+/// The pin made last; for `--selftest`.
+pub fn newest() -> Id {
+    all().last().copied().unwrap_or(0)
 }
 
 /// Shows which pin has the content of the clipboard, if that is known without
@@ -335,15 +408,16 @@ fn blink(id: Id) {
 }
 
 /// Shows a pin saved in an earlier run.
-pub fn revive(img: Dib, mut s: State) {
+pub fn revive(img: Dib, mut s: State) -> Id {
     s.scale = if s.scale.is_finite() { s.scale.clamp(0.001, 8.0) } else { 1.0 };
     s.density = s.density.clamp(1, 2);
     s.alpha = s.alpha.max(40);
     if !s.x.is_finite() || !s.y.is_finite() {
         (s.x, s.y) = (0.0, 0.0);
     }
-    show(img, s);
+    let id = show(img, s);
     rescue_all();
+    id
 }
 
 fn remove(id: Id) -> Option<Pin> {
@@ -365,9 +439,8 @@ fn close(id: Id) {
     let Some(pin) = remove(id) else { return };
     let state = pin.saved();
     CLOSED.with_borrow_mut(|c| {
-        c.push((Closed::new(pin.img), state));
-        let pixels = |p: &(Closed, State)| p.0.pixels;
-        while c.len() > 1 && (c.len() > KEEP_COUNT || c.iter().map(pixels).sum::<i64>() > KEEP_PIXELS) {
+        c.push((Closed::new(pin.img), state, pin.clip));
+        while c.len() > 1 && (c.len() > KEEP_COUNT || c.iter().map(|p| p.0.pixels).sum::<i64>() > KEEP_PIXELS) {
             c.remove(0);
         }
     });
@@ -389,10 +462,25 @@ pub fn close_all() {
 
 /// Brings back the most recently closed pin.
 pub fn restore() -> bool {
-    match CLOSED.with_borrow_mut(|c| c.pop()) {
-        Some((c, state)) => c.take().map(|img| revive(img, state)).is_some(),
-        None => false,
+    let Some((c, state, clip)) = CLOSED.with_borrow_mut(|c| c.pop()) else { return false };
+    let Some(img) = c.take() else { return false };
+    let id = revive(img, state);
+    with(id, |p| p.clip = clip);
+    true
+}
+
+/// The same, but passes over pictures that are on screen already.
+fn restore_other() -> bool {
+    while let Some((c, state, clip)) = CLOSED.with_borrow_mut(|c| c.pop()) {
+        let Some(img) = c.take() else { continue };
+        let twin = find_picture(&img);
+        let id = twin.unwrap_or_else(|| revive(img, state));
+        with(id, |p| p.clip = clip.or(p.clip));
+        if twin.is_none() {
+            return true;
+        }
     }
+    false
 }
 
 pub fn toggle_all() {
@@ -476,6 +564,7 @@ const SAVE: isize = 2;
 const SAVE_AS: isize = 3;
 const TOPMOST: isize = 4;
 const CLOSE: isize = 5;
+const ANNOTATE: isize = 6;
 const LEFT: isize = 10;
 const RIGHT: isize = 11;
 const FLIP_H: isize = 12;
@@ -521,6 +610,7 @@ fn command(id: Id, what: isize) {
             });
         }
         CLOSE => close(id),
+        ANNOTATE => overlay::annotate(id),
         PLUGIN.. => {
             with(id, |p| plugin::run((what - PLUGIN) as usize, p.source()));
         }
@@ -571,6 +661,7 @@ fn build_menu(id: Id, target: &View) -> Option<Retained<NSMenu>> {
         i
     };
     let e = app::menu();
+    item(&e, ANNOTATE, tr("标注", "Annotate"), " ", false).setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
     item(&e, LEFT, tr("向左旋转", "Rotate left"), "", false);
     item(&e, RIGHT, tr("向右旋转", "Rotate right"), "", false);
     item(&e, FLIP_H, tr("水平翻转", "Flip horizontally"), "", false);
@@ -681,6 +772,7 @@ define_class!(
                     remove(*self.ivars());
                 }
                 53 => command(*self.ivars(), CLOSE),
+                49 if !e.isARepeat() => command(*self.ivars(), ANNOTATE),
                 18 | 83 => zoom(*self.ivars(), None), // 1
                 _ => {}
             }
@@ -748,7 +840,7 @@ pub fn exercise(img: Dib, at: CGPoint) -> String {
         d.density = density;
         d.pixels_mut().copy_from_slice(&first);
         d.pixels_mut()[0] ^= change;
-        from_clipboard(d, at, number);
+        paste(number, at, || Some(d));
         all().len()
     };
     let count = all().len();
@@ -772,8 +864,39 @@ pub fn exercise(img: Dib, at: CGPoint) -> String {
     check("restore", restore());
     let id = *all().last().expect("a pin");
     check("restored state", states().pop() == saved && size(id) == (w / 2.0, h / 2.0));
+    // Pasting again and again brings back what was closed, one after the other.
     remove(id);
     check("remove is final", !restore());
+    let make = |c: u32| {
+        let mut d = Dib::new(60, 40).expect("picture");
+        d.pixels_mut().fill(c);
+        d
+    };
+    for i in 1..=3 {
+        paste(-10 - i, CGPoint::new(100.0 * i as f64, 300.0), || Some(make(i as u32)));
+    }
+    let place = |id| with(id, |p| (p.frame().origin.x, p.img.pixels()[0] & 0xFF_FFFF));
+    let ids = all();
+    ids.iter().for_each(|id| close(*id));
+    let press = || paste(-13, at, || None);
+    check("pasting restores the last one", press() && all().len() == 1 && place(newest()) == Some((300.0, 3)));
+    create(make(2), at); // so this one is passed over
+    check("then the one before that is new", press() && all().len() == 3 && place(newest()) == Some((100.0, 1)));
+    check("then points out", press() && all().len() == 3 && with(all()[0], |p| p.flash) == Some(5));
+    check("new content is pinned", paste(-14, CGPoint::new(1e6, 1e6), || Some(make(9))) && all().len() == 4);
+    let f = with(newest(), |p| p.frame()).unwrap_or_default();
+    let s = flip(NSScreen::mainScreen(MainThreadMarker::new().expect("main thread")).expect("screen").frame());
+    check("and fits the screen", f.origin.x + f.size.width <= s.size.width && f.origin.y + f.size.height <= s.size.height);
+    // Drawing on a pin with an effect, shown at a third of its size.
+    let id = create(make(0x204060), at);
+    command(id, INVERT);
+    let line = Shape { kind: Kind::Rect, color: 0xFF0000, size: 2.0, pts: vec![(3, 3), (15, 9)], text: String::new(), extent: (0, 0), zoom: 1.0 };
+    check("drawing works", draw_on(id, &[line], 20));
+    let now = with(id, |p| (p.img.get(0, 0).map(|c| c & 0xFF_FFFF), p.img.get(28, 10).map(|c| c & 0xFF_FFFF), p.state.invert, p.fx.is_none()));
+    check("drawing keeps its color", now == Some((Some(0xDFBF9F), Some(0xFF0000), false, true)));
+    all().into_iter().for_each(|id| {
+        remove(id);
+    });
     if bad.is_empty() {
         "pins: all checks ok".into()
     } else {

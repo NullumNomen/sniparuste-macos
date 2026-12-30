@@ -4,7 +4,7 @@
 //! `window` receives the input and brings the `Scene` to the screen.
 
 use crate::canvas::*;
-use crate::annot::{Kind, Shape};
+use crate::annot::{Kind, Shape, MIN_BLOCK};
 use crate::geom::*;
 use crate::lang::tr;
 use crate::toolbar::{self, Action, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
@@ -59,6 +59,7 @@ enum Key {
     Right,
     Up,
     Down,
+    Space,
     Char(char),
 }
 
@@ -127,6 +128,9 @@ pub struct Overlay {
     quick: bool,
     /// Pins as soon as something is selected, and copies it.
     pin: bool,
+    /// The pin being annotated. Then `shot` is that pin as it is on screen, all
+    /// of it selected for good, and `Action::Pin` keeps what was drawn.
+    fixed: Option<isize>,
     /// Width of a round handle.
     knob: i32,
 }
@@ -176,6 +180,7 @@ impl Overlay {
             locked: None,
             quick: false,
             pin: false,
+            fixed: None,
             knob: 2 * px(5.0),
             shot,
         })
@@ -324,7 +329,7 @@ impl Overlay {
         let new = Scene {
             sel,
             // On a very small selection the handles would hide the content.
-            handles: !matches!(mode, Mode::Idle | Mode::Pressed(_)) && sel.is_some_and(|s| s.w().min(s.h()) >= 3 * self.knob),
+            handles: self.fixed.is_none() && !matches!(mode, Mode::Idle | Mode::Pressed(_)) && sel.is_some_and(|s| s.w().min(s.h()) >= 3 * self.knob),
             mag: magnify.then(|| place_magnifier(self.cursor, self.mag.w, self.mag.h, self.px(20.0), &mon)),
             bar,
             tip: bar.filter(|_| self.hover.is_some() || self.note.is_some()).map(|r| {
@@ -336,7 +341,7 @@ impl Overlay {
                 let l = self.cursor.0 - w / 2;
                 R::new(l, t, l + w, t + h).shift_into(&mon)
             }),
-            label: sel.map(|s| {
+            label: sel.filter(|_| self.fixed.is_none()).map(|s| {
                 let (w, h) = (self.label.w, self.label.h);
                 let t = if s.t - gap - h >= 0 { s.t - gap - h } else { s.t + gap };
                 R::new(s.l, t, s.l + w, t + h).shift_into(&self.shot.bounds())
@@ -346,7 +351,7 @@ impl Overlay {
             if new.mag.is_some() {
                 self.draw_magnifier();
             }
-            if let Some(s) = self.note.as_deref().or(self.hover.map(Btn::hint)) {
+            if let Some(s) = self.note.as_deref().or(self.hover.map(|b| self.hint(b))) {
                 fill(self.tip.dc, &self.tip.bounds(), 0x3A4049);
                 text(self.tip.dc, &self.font, &self.tip.bounds(), s, INK);
             }
@@ -356,6 +361,14 @@ impl Overlay {
         }
         self.scene = new;
         self.invalidate(&old, &new);
+    }
+
+    fn hint(&self, b: Btn) -> &'static str {
+        match b {
+            Btn::Act(Action::Pin) if self.fixed.is_some() => tr("完成  空格", "Done  Space"),
+            Btn::Act(Action::Cancel) if self.fixed.is_some() => tr("放弃  Esc", "Discard  Esc"),
+            b => b.hint(),
+        }
     }
 
     fn item_at(&self, bar: &R, p: (i32, i32)) -> Option<Btn> {
@@ -422,8 +435,7 @@ impl Overlay {
         let n = self.style.size as f32;
         self.scale
             * match kind {
-                // Smaller blocks would leave text readable.
-                Kind::Mosaic | Kind::Smear => (3.5 + 1.6 * n).max(8.0),
+                Kind::Mosaic | Kind::Smear => (3.5 + 1.6 * n).max(MIN_BLOCK),
                 Kind::Text => 8.0 + 2.0 * n,
                 Kind::Number => 7.0 + n,
                 _ => n / 2.0,
@@ -457,6 +469,7 @@ impl Overlay {
             pts: vec![p],
             text: if kind == Kind::Number { n.to_string() } else { String::new() },
             extent: (0, 0),
+            zoom: 1.0,
         };
         if kind == Kind::Text {
             s.remeasure();
@@ -590,6 +603,9 @@ impl Overlay {
     }
 
     fn touched(&self, p: (i32, i32)) -> u8 {
+        if self.fixed.is_some() {
+            return if self.shot.bounds().contains(p) { INSIDE } else { 0 };
+        }
         self.scene.sel.map_or(0, |s| hit(&s, p, self.px(7.0)))
     }
 
@@ -611,6 +627,9 @@ impl Overlay {
             if let Some(t) = self.tool.filter(|_| part == INSIDE) {
                 self.begin(t, p);
                 return None;
+            }
+            if self.fixed.is_some() {
+                return (part == 0).then_some(Action::Pin);
             }
             // Starting a new selection would throw the annotations away.
             if part == 0 && (self.tool.is_some() || !self.shapes.is_empty()) {
@@ -715,7 +734,7 @@ impl Overlay {
     }
 
     fn nudge(&mut self, dx: i32, dy: i32, grow: bool) {
-        let (Mode::Selected, Some(s)) = (self.mode, self.scene.sel) else { return };
+        let (Mode::Selected, Some(s), None) = (self.mode, self.scene.sel, self.fixed) else { return };
         let all = self.shot.bounds();
         let step = self.step((s.l, s.t));
         let (dx, dy) = (dx * step, dy * step);
@@ -738,11 +757,12 @@ impl Overlay {
         if self.button_at(self.cursor).is_some() {
             return Pointer::Hand;
         }
-        let idle = self.tool.is_none() && self.shapes.is_empty();
+        let idle = self.tool.is_none() && self.shapes.is_empty() && self.fixed.is_none();
         match self.touched(self.cursor) {
             0 => if idle { Pointer::Cross } else { Pointer::Arrow },
             INSIDE if self.tool == Some(Tool::Text) => Pointer::Text,
             INSIDE if self.tool.is_some() => Pointer::Cross,
+            INSIDE if self.fixed.is_some() => Pointer::Arrow,
             INSIDE => Pointer::Move,
             e if e == LEFT || e == RIGHT => Pointer::Horizontal,
             e if e == TOP || e == BOTTOM => Pointer::Vertical,
@@ -753,7 +773,7 @@ impl Overlay {
 
     /// Whether a double click at `p` copies the selection.
     fn copies_at(&self, p: (i32, i32)) -> bool {
-        self.tool.is_none() && self.button_at(p).is_none() && self.touched(p) == INSIDE
+        self.fixed.is_none() && self.tool.is_none() && self.button_at(p).is_none() && self.touched(p) == INSIDE
     }
 
     /// A right click leaves the tool, then the selection; false if there was
@@ -765,6 +785,9 @@ impl Overlay {
         }
         if self.leave_tool() {
             return true;
+        }
+        if self.fixed.is_some() {
+            return false;
         }
         self.shapes.clear();
         self.undone.clear();
@@ -820,7 +843,8 @@ impl Overlay {
                     return Outcome::CopyText(format!("#{c:06X}"));
                 }
             }
-            Key::Char('a') if cmd => {
+            Key::Space if self.fixed.is_some() => return Outcome::Finish(Action::Pin),
+            Key::Char('a') if cmd && self.fixed.is_none() => {
                 self.update(Mode::Selected, Some(self.monitor(self.cursor)));
                 if self.pin {
                     return Outcome::Finish(Action::Pin);
