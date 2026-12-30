@@ -31,8 +31,8 @@ It is new: so far it has run on one Mac, with macOS 27 and a single display that
 
 ## Install
 
-1. Download the latest zip from the **Releases** page, unpack it and move **Sniparuste** to Applications.
-   If there is no release yet, [build it](#build-from-source).
+1. Download the latest dmg from the [Releases](https://github.com/NullumNomen/sniparuste-macos/releases) page,
+   open it and drag **Sniparuste** to Applications.
 2. Open it. The app is not notarized by Apple, so macOS refuses the first time. Go to
    **System Settings › Privacy & Security**, scroll down and choose **Open Anyway**.
 3. It lives in the menu bar and asks for these permissions when they are first needed:
@@ -143,7 +143,7 @@ scripts/certificate.sh   # optional, once
 scripts/bundle.sh
 ```
 
-The result is `dist/Sniparuste.app`. `certificate.sh` makes a signing certificate in a keychain
+The result is `dist/Sniparuste.app`; `scripts/dmg.sh dist/Sniparuste.app Sniparuste.dmg` packs it. `certificate.sh` makes a signing certificate in a keychain
 of its own. With it, the permissions survive a rebuild.
 
 `sniparuste --selftest <folder>` checks the program on the real screen for about ten seconds.
