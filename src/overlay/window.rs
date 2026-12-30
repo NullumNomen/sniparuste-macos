@@ -67,7 +67,9 @@ impl Pane {
     fn new(o: &Overlay, area: R, coarse: i32, frame: CGRect, scale: f64) -> Pane {
         let mtm = MainThreadMarker::new().expect("main thread");
         let panel = Panel::new(frame, NSScreenSaverWindowLevel);
-        panel.setOpaque(true);
+        // Around a pin the screen stays as it is, but clicks there count.
+        panel.setOpaque(o.fixed.is_none());
+        panel.setIgnoresMouseEvents(false);
         panel.setAcceptsMouseMovedEvents(true);
         let size = CGRect::new(CGPoint::ZERO, frame.size);
         let input = Input::alloc(mtm).set_ivars((area.l, area.t, scale));
@@ -89,7 +91,9 @@ impl Pane {
         panel.makeFirstResponder(Some(&input));
 
         let shot = add(&root);
-        if coarse > 1 {
+        if o.fixed.is_some() {
+            set_picture(&shot, &o.shot);
+        } else if coarse > 1 {
             if let Some(d) = o.shot.shrink(&area, coarse) {
                 set_picture(&shot, &d);
             }
@@ -118,7 +122,11 @@ impl Pane {
         });
         let [label, bar, mag, tip] = std::array::from_fn(|_| add(&root));
         set_picture(&bar, &o.bar);
-        Pane { panel, area, scale, dark, border, knobs, label, bar, mag, tip, work, tiles: RefCell::default() }
+        let pane = Pane { panel, area, scale, dark, border, knobs, label, bar, mag, tip, work, tiles: RefCell::default() };
+        if o.fixed.is_some() {
+            place(&shot, Some(pane.at(&o.shot.bounds())));
+        }
+        pane
     }
 
     /// From pixels of the picture to points in this window.
@@ -135,7 +143,7 @@ impl Pane {
         }
         let line = o.px(2.0);
         // At a screen edge the border moves inside so it stays visible.
-        show(&self.border, s.sel.map(|s| s.inflate(line).intersect(&o.shot.bounds())));
+        show(&self.border, s.sel.map(|s| s.inflate(line).intersect(&if o.fixed.is_some() { self.area } else { o.shot.bounds() })));
         let knobs = s.sel.filter(|_| s.handles).map(|s| s.handles(o.knob / 2));
         for (i, l) in self.knobs.iter().enumerate() {
             show(l, knobs.map(|k| k[i]));
@@ -273,6 +281,15 @@ fn drag_on(panel: &Panel, a: (f64, f64), b: (f64, f64), wait: &impl Fn(f64)) {
     mouse(NSEventType::LeftMouseUp, b.0, b.1);
 }
 
+/// Sends a key press to a window, without the keyboard.
+fn key_on(panel: &Panel, typed: &str, code: u16, mods: NSEventModifierFlags) {
+    let s = NSString::from_str(typed);
+    let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::ZERO, mods, 0.0, panel.windowNumber(), None, &s, &s, false, code,
+    );
+    panel.sendEvent(&e.expect("event"));
+}
+
 /// The whole way of the snip-and-pin hotkey; used by `--selftest`.
 pub fn snip_and_pin(wait: &impl Fn(f64)) {
     start(true, true, None, true);
@@ -283,20 +300,13 @@ pub fn snip_and_pin(wait: &impl Fn(f64)) {
 
 /// Takes a real screenshot and sends mouse and key events to the real windows,
 /// without touching mouse, keyboard or clipboard; used by `--selftest`.
-pub fn live(wait: impl Fn(f64)) -> (String, Option<Dib>) {
+pub fn live(wait: impl Fn(f64)) -> (String, Vec<(&'static str, Dib)>) {
     let mut bad = Vec::new();
     let desktop = Desktop::now();
     let k = desktop.scale;
     start(true, true, None, false);
-    let Some(panel) = with(|o| o.view.panes[0].panel.clone()) else { return ("live: no overlay".into(), None) };
-    let number = panel.windowNumber();
-    let key = |typed: &str, code: u16, mods| {
-        let s = NSString::from_str(typed);
-        let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::ZERO, mods, 0.0, number, None, &s, &s, false, code,
-        );
-        panel.sendEvent(&e.expect("event"));
-    };
+    let Some(panel) = with(|o| o.view.panes[0].panel.clone()) else { return ("live: no overlay".into(), Vec::new()) };
+    let key = |typed, code, mods| key_on(&panel, typed, code, mods);
     let drag = |a, b| drag_on(&panel, a, b, &wait);
     let mut check = |name: &'static str, ok: bool| {
         if !ok {
@@ -374,16 +384,79 @@ pub fn live(wait: impl Fn(f64)) -> (String, Option<Dib>) {
     check("its pin is known", pin::point_out_number(number) && pin::states().len() == 1);
     pin::close_all();
     check("closed, so not known", !pin::point_out_number(number));
-    if let Some(img) = export::paste_image() {
-        pin::from_clipboard(img, CGPoint::new(10.0, 10.0), number);
+    if let Some(img) = export::paste_image(k) {
+        pin::forget();
+        check("pinned again from the clipboard", pin::paste(number, CGPoint::new(10.0, 10.0), || Some(img)) && pin::states().len() == 1);
     }
-    check("pinned again from the clipboard", pin::states().len() == 1);
     pin::close_all();
     start(true, true, None, true);
     cancel();
     check("snip and pin cancelled", pin::states().is_empty() && export::clipboard_number() == number);
+
+    // Drawing on a pin that is shown at half its size.
+    let mut d = Dib::new(800 * k, 400 * k).expect("picture");
+    d.density = k;
+    d.pixels_mut().fill(0x808080);
+    pin::forget();
+    pin::revive(d, crate::session::State {
+        image: 1, x: 300.0, y: 200.0, scale: 0.5, density: k, alpha: 120, topmost: true, gray: false, invert: false,
+    });
+    let id = pin::newest();
+    let changed = || {
+        let mut n = 0;
+        pin::with_image(pin::states()[0].image, |d| n = d.pixels().iter().filter(|p| *p & 0xFF_FFFF != 0x808080).count());
+        n
+    };
+    let open = || {
+        annotate(id);
+        with(|o| o.view.panes[0].panel.clone())
+    };
+    let mut toolbar = None;
+    if let Some(p) = open() {
+        wait(0.1);
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let below = |x: f64, y: f64| NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(NSPoint::new(x, p.frame().size.height - y), 0, mtm);
+        check("clicks beside the pin arrive", below(900.0, 700.0) == p.windowNumber() && below(400.0, 250.0) == p.windowNumber());
+        key_on(&p, "1", 18, none);
+        drag_on(&p, (350.0, 230.0), (450.0, 300.0), &wait);
+        wait(0.1);
+        toolbar = screen::capture(&desktop);
+        key_on(&p, "\u{F703}", 124, none); // must not move it
+        key_on(&p, " ", 49, none);
+        check("space keeps the drawing", !is_open() && changed() > 1000);
+    } else {
+        check("toolbar on a pin", false);
+    }
+    let kept = changed();
+    if let Some(p) = open() {
+        key_on(&p, "1", 18, none);
+        drag_on(&p, (500.0, 230.0), (600.0, 300.0), &wait);
+        key_on(&p, "\u{1b}", 53, none);
+        check("Esc leaves the tool first", is_open());
+        key_on(&p, "\u{1b}", 53, none);
+        check("Esc discards", !is_open() && changed() == kept);
+    }
+    if let Some(p) = open() {
+        key_on(&p, "1", 18, none);
+        drag_on(&p, (500.0, 230.0), (600.0, 300.0), &wait);
+        let before = export::clipboard_number();
+        key_on(&p, "\r", 36, none);
+        check("Enter keeps and copies", !is_open() && changed() > kept && export::clipboard_number() != before);
+    }
+    if let Some(p) = open() {
+        drag_on(&p, (900.0, 700.0), (900.0, 700.0), &wait);
+        check("a click beside the pin ends it", !is_open() && pin::states().len() == 1);
+    }
+    pin::close_all();
+    pin::forget();
+
+    export::copy_text("\n  第一行 First line\n\tsecond\n");
+    check("text becomes a picture", export::paste_image(k).is_some_and(|d| d.density == k && d.h > 40 * k));
+    export::copy_text(" \n");
+    check("only space is nothing", export::paste_image(k).is_none());
     let result = if bad.is_empty() { "all checks ok".into() } else { format!("FAILED {bad:?}") };
-    (format!("live: {result}"), seen)
+    let seen = [("live", seen), ("pin-toolbar", toolbar)];
+    (format!("live: {result}"), seen.into_iter().filter_map(|(n, d)| Some((n, d?))).collect())
 }
 
 thread_local! {
@@ -439,20 +512,9 @@ pub fn start(dim: bool, snap: bool, quick: Option<CGPoint>, pin: bool) {
         let t = o.target();
         o.update(Mode::Idle, t);
     }
-    let under = o.cursor;
-    let key = o.view.panes.iter().position(|p| p.area.contains(under)).unwrap_or(0);
-    let panels: Vec<_> = o.view.panes.iter().map(|p| p.panel.clone()).collect();
     let prepared = t.elapsed();
-    CURRENT.set(Some(o));
-    OPEN.store(true, Ordering::Relaxed);
-    for p in &panels {
-        p.orderFrontRegardless();
-    }
     // A quick pin leaves the keyboard where it is.
-    if let Some(p) = panels.get(key).filter(|_| quick.is_none()) {
-        p.makeKeyWindow();
-        show_pointer();
-    }
+    show(o, quick.is_none());
     log::write(&format!(
         "snip {}x{} dim={dim} capture={:.1}ms prepare={:.1}ms visible={:.1}ms",
         v.w(),
@@ -464,6 +526,51 @@ pub fn start(dim: bool, snap: bool, quick: Option<CGPoint>, pin: bool) {
     if quick.is_none() && snap {
         with(|o| o.find_edges());
     }
+}
+
+/// Puts the overlay on screen, if wanted with the keyboard.
+fn show(o: Overlay, keyboard: bool) {
+    let under = o.cursor;
+    let key = o.view.panes.iter().position(|p| p.area.contains(under)).unwrap_or(0);
+    let panels: Vec<_> = o.view.panes.iter().map(|p| p.panel.clone()).collect();
+    CURRENT.set(Some(o));
+    OPEN.store(true, Ordering::Relaxed);
+    for p in &panels {
+        p.orderFrontRegardless();
+    }
+    if let Some(p) = panels.get(key).filter(|_| keyboard) {
+        p.makeKeyWindow();
+        show_pointer();
+    }
+}
+
+/// Opens the toolbar for drawing on a pin.
+pub fn annotate(id: isize) {
+    if is_open() {
+        return;
+    }
+    let desktop = Desktop::now();
+    let Some((shot, r)) = pin::on_screen(id, &desktop) else { return };
+    let cur = desktop.pixel(screen::cursor());
+    let Some(mut o) = Overlay::new(shot, (r.l, r.t), false, &desktop.areas(), cur, desktop.scale as f32) else { return };
+    o.fixed = Some(id);
+    o.attach(&desktop);
+    let all = o.shot.bounds();
+    o.update(Mode::Selected, Some(all));
+    show(o, true);
+}
+
+/// Ends drawing on a pin, then does with the pin what was asked for.
+fn finish_pin(id: isize, action: Action) {
+    if action != Action::Cancel {
+        let ok = with(|o| o.shapes.is_empty() || pin::draw_on(id, &o.shapes, o.shot.w));
+        if ok != Some(true) {
+            app::notify(tr("操作失败", "Something went wrong"), tr("内存不足。", "Out of memory."));
+            return;
+        }
+    }
+    close();
+    pin::act(id, action);
 }
 
 /// The mouse moved to `p`, in points, during a quick pin.
@@ -489,7 +596,9 @@ pub fn quick_end(at: Option<CGPoint>) {
 /// Gives up, for example because the screens have changed.
 pub fn cancel() {
     if is_open() {
-        finish(Action::Cancel);
+        // Drawings on a pin are not lost.
+        let fixed = with(|o| o.fixed.is_some()) == Some(true);
+        finish(if fixed { Action::Pin } else { Action::Cancel });
     }
 }
 
@@ -497,6 +606,9 @@ fn finish(action: Action) {
     let t = Instant::now();
     let mut copy = None;
     with(|o| o.commit()); // text still being typed counts too
+    if let Some(Some(id)) = with(|o| o.fixed) {
+        return finish_pin(id, action);
+    }
     if action != Action::Cancel {
         let Some(Some(sel)) = with(|o| o.scene.sel) else { return };
         let Some(Some((img, r))) = with(|o| o.cut(&sel)) else {
@@ -522,6 +634,15 @@ fn finish(action: Action) {
             Action::Cancel => {}
         }
     }
+    close();
+    if let Some(id) = copy {
+        // Copying takes a moment, so what is on screen changes first.
+        CATransaction::flush();
+        pin::copy(id);
+    }
+}
+
+fn close() {
     let o = CURRENT.take();
     OPEN.store(false, Ordering::Relaxed);
     COMPOSING.set(false);
@@ -529,11 +650,6 @@ fn finish(action: Action) {
         o.close();
     }
     NSCursor::arrowCursor().set();
-    if let Some(id) = copy {
-        // Copying takes a moment, so what is on screen changes first.
-        CATransaction::flush();
-        pin::copy(id);
-    }
 }
 
 fn show_pointer() {
@@ -576,6 +692,7 @@ fn read_key(e: &NSEvent) -> Option<Key> {
     Some(match code {
         53 => Key::Escape,
         36 | 76 => Key::Return,
+        49 => Key::Space,
         123 => Key::Left,
         124 => Key::Right,
         125 => Key::Down,
@@ -697,7 +814,8 @@ define_class!(
         fn right_mouse_up(&self, e: &NSEvent) {
             let p = self.point(e);
             if with(|o| o.step_back(p)) != Some(true) {
-                return finish(Action::Cancel);
+                let fixed = with(|o| o.fixed.is_some()) == Some(true);
+                return finish(if fixed { Action::Pin } else { Action::Cancel });
             }
             self.after_input();
         }
@@ -715,6 +833,10 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, e: &NSEvent) {
             let typing = with(|o| o.is_typing()) == Some(true);
+            // Held down, the key that opened the toolbar would close it again.
+            if !typing && e.isARepeat() && read_key(e) == Some(Key::Space) {
+                return;
+            }
             let composing = with(|o| o.marked > 0) == Some(true);
             // An input method needs Esc and Enter while composing.
             if typing && (composing || read_key(e) != Some(Key::Escape)) {

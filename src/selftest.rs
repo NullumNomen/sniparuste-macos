@@ -79,8 +79,8 @@ pub fn run(dir: &str) {
     if screen::allowed() {
         let (line, seen) = objc2::rc::autoreleasepool(|_| overlay::live(wait));
         let _ = writeln!(out, "{line}");
-        if let Some(d) = seen {
-            picture(dir, "live.png", &d);
+        for (name, d) in seen {
+            picture(dir, &format!("{name}.png"), &d);
         }
         pin::forget();
         let mut used = Vec::new();

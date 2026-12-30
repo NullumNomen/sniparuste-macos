@@ -5,6 +5,9 @@ use crate::geom::R;
 
 type P = (f32, f32);
 
+/// Smaller mosaic blocks would leave text readable.
+pub const MIN_BLOCK: f32 = 8.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Rect,
@@ -28,6 +31,8 @@ pub struct Shape {
     pub text: String,
     /// Measured text size, kept up to date by `remeasure`.
     pub extent: (i32, i32),
+    /// Grows with the picture; 1 as drawn.
+    pub zoom: f32,
 }
 
 /// Coverage of one shape; overlapping parts never blend twice.
@@ -240,7 +245,7 @@ impl Shape {
     }
 
     fn head(&self) -> f32 {
-        self.size * 3.2 + 6.0
+        self.size * 3.2 + 6.0 * self.zoom
     }
 
     pub fn bounds(&self) -> R {
@@ -269,6 +274,31 @@ impl Shape {
         let line = measure(&font, " ").1;
         let b = self.pts[0].1 + self.extent.1;
         R::new(x, b - line, x + (self.size as i32 / 12).max(1), b)
+    }
+
+    /// The same on a picture `k` times as large. What a mosaic hides stays
+    /// hidden: its blocks do not get too fine and its area rounds outwards.
+    pub fn scaled(&self, k: f32) -> Shape {
+        let mut s = Shape { size: self.size * k, zoom: self.zoom * k, ..self.clone() };
+        for p in &mut s.pts {
+            let at = |v: i32| ((v as f32 + 0.5) * k).floor() as i32;
+            *p = (at(p.0), at(p.1));
+        }
+        match s.kind {
+            Kind::Mosaic => {
+                let b = self.bounds();
+                let (lo, hi) = (|v: i32| (v as f32 * k).floor() as i32, |v: i32| (v as f32 * k).ceil() as i32);
+                s.pts = vec![(lo(b.l), lo(b.t)), (hi(b.r) - 1, hi(b.b) - 1)];
+                s.size = s.size.max(MIN_BLOCK);
+            }
+            Kind::Smear => s.size = s.size.max(MIN_BLOCK),
+            Kind::Text => {
+                s.pts = self.pts.iter().map(|p| ((p.0 as f32 * k).round() as i32, (p.1 as f32 * k).round() as i32)).collect();
+                s.remeasure();
+            }
+            _ => {}
+        }
+        s
     }
 
     /// Too small to have been drawn on purpose.
@@ -347,7 +377,7 @@ mod tests {
     use super::*;
 
     fn shape(kind: Kind, pts: &[(i32, i32)], size: f32) -> Shape {
-        let mut s = Shape { kind, color: 0xFF0000, size, pts: pts.to_vec(), text: "7".into(), extent: (0, 0) };
+        let mut s = Shape { kind, color: 0xFF0000, size, pts: pts.to_vec(), text: "7".into(), extent: (0, 0), zoom: 1.0 };
         s.remeasure();
         s
     }
@@ -410,6 +440,23 @@ mod tests {
             }
             let same = full.pixels().iter().zip(parts.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0);
             assert!(same, "{:?}", s.kind);
+        }
+    }
+
+    #[test]
+    fn scaled_shapes_cover_the_same_part() {
+        let m = shape(Kind::Mosaic, &[(3, 5), (10, 9)], 10.0);
+        for k in [0.3f32, 1.0, 2.5] {
+            let (b, s) = (m.bounds(), m.scaled(k));
+            let n = s.bounds();
+            assert!(n.l as f32 <= b.l as f32 * k && n.t as f32 <= b.t as f32 * k, "{k}");
+            assert!(n.r as f32 >= b.r as f32 * k && n.b as f32 >= b.b as f32 * k, "{k}");
+            assert!(s.size >= MIN_BLOCK);
+        }
+        for s in everything() {
+            let (one, two) = (s.scaled(1.0), s.scaled(2.0));
+            assert_eq!((one.pts, one.size), (s.pts.clone(), s.size.max(if matches!(s.kind, Kind::Mosaic | Kind::Smear) { MIN_BLOCK } else { 0.0 })));
+            assert!(two.bounds().w() as f32 > s.bounds().w() as f32 * 1.6, "{:?}", s.kind);
         }
     }
 

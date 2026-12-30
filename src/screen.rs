@@ -71,6 +71,12 @@ impl Desktop {
         (px(p.x), px(p.y))
     }
 
+    /// Pixels per point of the screen at `p`.
+    pub fn density_at(&self, p: CGPoint) -> i32 {
+        let p = self.pixel(p);
+        self.screens.iter().find(|s| self.area(&s.frame).contains(p)).map_or(1, |s| s.density)
+    }
+
     pub fn areas(&self) -> Vec<R> {
         self.screens.iter().map(|s| self.area(&s.frame)).collect()
     }

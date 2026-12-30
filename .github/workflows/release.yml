@@ -1,8 +1,8 @@
 name: Build
 
 on:
+  # Changes reach main through pull requests, so main needs no run of its own.
   push:
-    branches: [main]
     tags: ["v*"]
   pull_request:
 

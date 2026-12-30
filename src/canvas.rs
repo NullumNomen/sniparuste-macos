@@ -123,6 +123,21 @@ impl Dib {
         self.copy()?.into_image(CGBitmapInfo(CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0))
     }
 
+    /// The whole picture at another size; with `hard` pixels stay squares.
+    pub fn scaled(&self, w: i32, h: i32, hard: bool) -> Option<Dib> {
+        if (w, h) == (self.w, self.h) {
+            return self.copy();
+        }
+        let mut d = Dib::new(w, h)?;
+        d.density = self.density;
+        let c = context(d.dc)?;
+        let quality = if hard { CGInterpolationQuality::None } else { CGInterpolationQuality::High };
+        CGContext::set_interpolation_quality(Some(&c), quality);
+        let all = CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64));
+        CGContext::draw_image(Some(&c), all, self.image(&self.bounds()).as_deref());
+        Some(d)
+    }
+
     pub fn copy(&self) -> Option<Dib> {
         self.crop(&self.bounds())
     }
@@ -216,13 +231,20 @@ impl Font {
     }
 
     fn typeset(&self, s: &str) -> CFRetained<CTLine> {
+        unsafe { CTLine::with_attributed_string(&self.attributed(s)) }
+    }
+
+    fn attributed(&self, s: &str) -> CFRetained<CFAttributedString> {
         unsafe {
             let yes = CFBoolean::new(true);
-            let keys: [&CFString; 2] = [kCTFontAttributeName, kCTForegroundColorFromContextAttributeName];
-            let values: [&CFType; 2] = [&self.font, yes];
+            // Otherwise macOS may mix in Japanese shapes, which are bolder.
+            let kana = s.chars().any(|c| ('\u{3041}'..='\u{30FF}').contains(&c));
+            let language = CFString::from_static_str(if kana { "ja" } else { "zh-Hans" });
+            let keys: [&CFString; 3] = [kCTFontAttributeName, kCTForegroundColorFromContextAttributeName, kCTLanguageAttributeName];
+            let values: [&CFType; 3] = [&self.font, yes, &language];
             let attributes = CFDictionary::from_slices(&keys, &values);
             let text = CFAttributedString::new(None, Some(&CFString::from_str(s)), Some(attributes.as_opaque()));
-            CTLine::with_attributed_string(&text.expect("attributed string"))
+            text.expect("attributed string")
         }
     }
 }
@@ -300,9 +322,71 @@ pub fn measure(font: &Font, s: &str) -> (i32, i32) {
     (w, s.split('\n').count() as i32 * font.line().0)
 }
 
+/// Text as a picture: dark on white, wrapped. None if there is only space.
+pub fn text_picture(s: &str, density: i32) -> Option<Dib> {
+    const CHARS: usize = 20_000;
+    let (pad, wide, high) = (12 * density, 720 * density, 4000 * density);
+    let mut cut = s.chars().nth(CHARS).is_some();
+    let clean: String = s.chars().take(CHARS).filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect();
+    let clean = clean.replace('\t', "    ");
+    let lines: Vec<&str> = clean.split('\n').map(str::trim_end).collect();
+    let first = lines.iter().position(|l| !l.is_empty())?;
+    let last = lines.iter().rposition(|l| !l.is_empty())?;
+    let font = Font::new(15 * density);
+    let (step, max) = (font.line().0, wide - 2 * pad);
+    let most = ((high - 2 * pad) / step) as usize;
+    let mut rows = Vec::new();
+    'all: for l in &lines[first..=last] {
+        let setter = unsafe { CTTypesetter::with_attributed_string(&font.attributed(l)) };
+        let (mut at, end) = (0, l.encode_utf16().count() as isize);
+        loop {
+            if rows.len() == most {
+                cut = true;
+                break 'all;
+            }
+            let n = unsafe { setter.suggest_line_break(at, max as f64) }.max(1);
+            rows.push(unsafe { setter.line(CFRange { location: at, length: n.min(end - at) }) });
+            at += n;
+            if at >= end {
+                break;
+            }
+        }
+    }
+    if cut {
+        rows.truncate(most - 1);
+        rows.push(font.typeset("…"));
+    }
+    let w = rows.iter().map(|l| width(l)).max().unwrap_or(0).min(max);
+    let mut d = Dib::new(w + 2 * pad, rows.len() as i32 * step + 2 * pad)?;
+    d.density = density;
+    d.pixels_mut().fill(0xFF_FFFF);
+    let rows = rows.into_iter().enumerate().map(|(i, l)| (pad, pad + i as i32 * step, l));
+    unsafe {
+        draw_lines(d.dc, &font, 0x202428, rows);
+    }
+    Some(d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_becomes_a_picture() {
+        let size = |s: &str| text_picture(s, 1).map(|d| (d.w, d.h));
+        assert_eq!((size(""), size(" \n\t\r\n ")), (None, None));
+        let one = size("Hello 你好").unwrap();
+        assert_eq!(size("\r\n\nHello 你好  \n\n").unwrap(), one);
+        assert!(size("\tHello 你好").unwrap().0 > one.0);
+        let line = size("a\nb").unwrap().1 - size("a").unwrap().1;
+        assert_eq!(size("a\n\nb").unwrap().1, one.1 + 2 * line);
+        let long = size(&"word 文字 ".repeat(100)).unwrap();
+        assert!(long.0 <= 720 && long.0 > 600 && long.1 > 3 * line);
+        assert!(size(&"x\n".repeat(19_000)).unwrap().1 <= 4000);
+        assert!(size(&"😀".repeat(30_000)).unwrap().1 <= 4000);
+        let d = text_picture("Hello", 2).unwrap();
+        assert!(d.density == 2 && d.pixels().iter().any(|p| p & 0xFF < 0x60));
+    }
 
     #[test]
     fn blit_and_fill_stay_inside() {
