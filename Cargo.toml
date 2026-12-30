@@ -1,0 +1,36 @@
+[package]
+name = "sniparuste"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Lightweight screenshot and pin tool for macOS"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-text = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-service-management = "0.3"
+png = "0.17"
+
+# Only to check our own small parser against.
+[dev-dependencies]
+toml = "0.8"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

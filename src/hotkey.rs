@@ -1,0 +1,202 @@
+//! Global hotkeys, and the names of keys. Carbon still is the usual way: it
+//! needs no permission and the program sees nothing but its own hotkeys.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::ptr::null_mut;
+
+/// Modifier bits.
+pub const OPTION: u32 = 1;
+pub const CONTROL: u32 = 2;
+pub const SHIFT: u32 = 4;
+pub const COMMAND: u32 = 8;
+
+/// In the order they are written.
+const MODIFIERS: [(u32, &str, char); 4] =
+    [(CONTROL, "Ctrl", '⌃'), (OPTION, "Option", '⌥'), (SHIFT, "Shift", '⇧'), (COMMAND, "Cmd", '⌘')];
+
+/// Key codes, which mean places on a US keyboard.
+const KEYS: [(u32, &str); 95] = [
+    (0, "A"), (11, "B"), (8, "C"), (2, "D"), (14, "E"), (3, "F"), (5, "G"), (4, "H"), (34, "I"), (38, "J"),
+    (40, "K"), (37, "L"), (46, "M"), (45, "N"), (31, "O"), (35, "P"), (12, "Q"), (15, "R"), (1, "S"), (17, "T"),
+    (32, "U"), (9, "V"), (13, "W"), (7, "X"), (16, "Y"), (6, "Z"), (29, "0"), (18, "1"), (19, "2"), (20, "3"),
+    (21, "4"), (23, "5"), (22, "6"), (26, "7"), (28, "8"), (25, "9"), (122, "F1"), (120, "F2"), (99, "F3"),
+    (118, "F4"), (96, "F5"), (97, "F6"), (98, "F7"), (100, "F8"), (101, "F9"), (109, "F10"), (103, "F11"),
+    (111, "F12"), (105, "F13"), (107, "F14"), (113, "F15"), (106, "F16"), (64, "F17"), (79, "F18"), (80, "F19"),
+    (90, "F20"), (115, "Home"), (119, "End"), (116, "PgUp"), (121, "PgDn"), (114, "Insert"), (117, "Delete"),
+    (49, "Space"), (123, "Left"), (124, "Right"), (125, "Down"), (126, "Up"), (27, "-"), (24, "="), (33, "["),
+    (30, "]"), (41, ";"), (39, "'"), (43, ","), (47, "."), (44, "/"), (42, "\\"), (50, "`"), (82, "Num0"),
+    (83, "Num1"), (84, "Num2"), (85, "Num3"), (86, "Num4"), (87, "Num5"), (88, "Num6"), (89, "Num7"),
+    (91, "Num8"), (92, "Num9"), (65, "NumDecimal"), (67, "NumMultiply"), (69, "NumAdd"), (75, "NumDivide"),
+    (78, "NumSubtract"), (81, "NumEquals"), (76, "NumEnter"),
+];
+
+pub fn key_name(code: u32) -> Option<&'static str> {
+    KEYS.iter().find(|k| k.0 == code).map(|k| k.1)
+}
+
+/// Whether a key may be a hotkey without Control, Option or Command. Keys
+/// needed for typing and basic editing may not.
+pub fn works_alone(code: u32) -> bool {
+    let n = key_name(code).unwrap_or("");
+    matches!(n, "Home" | "End" | "PgUp" | "PgDn" | "Insert") || n.len() > 1 && n.starts_with('F')
+}
+
+/// Parses e.g. "Ctrl+Option+A" into modifier bits and a key code.
+pub fn parse(s: &str) -> Option<(u32, u32)> {
+    let (mut mods, mut key) = (0, None);
+    for part in s.split('+').map(str::trim) {
+        if let Some(m) = MODIFIERS.iter().find(|m| m.1.eq_ignore_ascii_case(part)) {
+            mods |= m.0;
+        } else if key.is_some() {
+            return None;
+        } else {
+            key = Some(KEYS.iter().find(|k| k.1.eq_ignore_ascii_case(part))?.0);
+        }
+    }
+    key.map(|k| (mods, k))
+}
+
+/// The inverse of `parse`; None for keys that cannot be hotkeys here.
+pub fn name(mods: u32, code: u32) -> Option<String> {
+    let k = key_name(code)?;
+    Some(MODIFIERS.iter().filter(|m| mods & m.0 != 0).map(|m| format!("{}+", m.1)).collect::<String>() + k)
+}
+
+/// As macOS writes it in menus: ⌃⌥A.
+pub fn symbols(s: &str) -> String {
+    let Some((mods, code)) = parse(s) else { return s.into() };
+    let signs = MODIFIERS.iter().filter(|m| mods & m.0 != 0).map(|m| m.2);
+    signs.collect::<String>() + key_name(code).unwrap_or("")
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HotKeyId {
+    signature: u32,
+    id: u32,
+}
+
+#[repr(C)]
+struct EventType {
+    class: u32,
+    kind: u32,
+}
+
+type Handler = extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(target: *mut c_void, f: Handler, n: usize, types: *const EventType, data: *mut c_void, out: *mut *mut c_void) -> i32;
+    fn GetEventParameter(event: *mut c_void, name: u32, kind: u32, actual: *mut u32, size: usize, got: *mut usize, out: *mut c_void) -> i32;
+    fn RegisterEventHotKey(code: u32, mods: u32, id: HotKeyId, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
+    fn UnregisterEventHotKey(key: *mut c_void) -> i32;
+}
+
+const fn four(s: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*s)
+}
+
+/// Fails if another program holds the key.
+const EXCLUSIVE: u32 = 1;
+
+thread_local! {
+    static ACTIVE: RefCell<Vec<*mut c_void>> = const { RefCell::new(Vec::new()) };
+    static PRESSED: Cell<Option<fn(u32)>> = const { Cell::new(None) };
+}
+
+extern "C" fn on_event(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32 {
+    let mut id = HotKeyId { signature: 0, id: 0 };
+    let size = std::mem::size_of::<HotKeyId>();
+    let r = unsafe {
+        GetEventParameter(event, four(b"----"), four(b"hkid"), null_mut(), size, null_mut(), &mut id as *mut _ as _)
+    };
+    if let Some(f) = PRESSED.get().filter(|_| r == 0) {
+        f(id.id);
+    }
+    0
+}
+
+/// Has `f` called with the number of each hotkey pressed.
+pub fn listen(f: fn(u32)) {
+    PRESSED.set(Some(f));
+    let types = EventType { class: four(b"keyb"), kind: 5 };
+    unsafe {
+        InstallEventHandler(GetApplicationEventTarget(), on_event, 1, &types, null_mut(), null_mut());
+    }
+}
+
+fn register(id: u32, mods: u32, code: u32, options: u32) -> Option<*mut c_void> {
+    let carbon = [(COMMAND, 0x100), (SHIFT, 0x200), (OPTION, 0x800), (CONTROL, 0x1000)];
+    let mods = carbon.iter().filter(|m| mods & m.0 != 0).map(|m| m.1).sum();
+    let mut key = null_mut();
+    let id = HotKeyId { signature: four(b"SnpR"), id };
+    let r = unsafe { RegisterEventHotKey(code, mods, id, GetApplicationEventTarget(), options, &mut key) };
+    (r == 0).then_some(key)
+}
+
+/// Replaces all hotkeys, numbered from 0, and returns those that did not work.
+pub fn set(keys: &[&str]) -> Vec<String> {
+    clear();
+    let mut failed = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        match parse(k).and_then(|(m, c)| register(i as u32, m, c, 0)) {
+            Some(h) => ACTIVE.with_borrow_mut(|a| a.push(h)),
+            None => failed.push(k.to_string()),
+        }
+    }
+    failed
+}
+
+pub fn clear() {
+    for h in ACTIVE.take() {
+        unsafe {
+            UnregisterEventHotKey(h);
+        }
+    }
+}
+
+/// Whether no other program holds this hotkey.
+pub fn is_free(mods: u32, code: u32) -> bool {
+    match register(u32::MAX, mods, code, EXCLUSIVE) {
+        Some(h) => {
+            unsafe {
+                UnregisterEventHotKey(h);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkeys() {
+        assert_eq!(parse("Ctrl+Option+A"), Some((CONTROL | OPTION, 0)));
+        assert_eq!(parse("F1"), Some((0, 122)));
+        assert_eq!(parse("shift + f12"), Some((SHIFT, 111)));
+        assert_eq!(parse("cmd+pgdn"), Some((COMMAND, 121)));
+        assert_eq!(symbols("Ctrl+Option+A"), "⌃⌥A");
+        let code = |n: &str| parse(n).unwrap().1;
+        assert!(["PgUp", "PgDn", "F5", "Home"].iter().all(|n| works_alone(code(n))));
+        assert!(["A", "F", "Up", "Delete", "Space", "Num1"].iter().all(|n| !works_alone(code(n))));
+        for bad in ["", "Ctrl", "A+B", "F25", "F0", "Ctrl+??", "截图"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for mods in 0..16 {
+            for code in 0..128 {
+                if let Some(s) = name(mods, code) {
+                    assert_eq!(parse(&s), Some((mods, code)), "{s}");
+                }
+            }
+        }
+    }
+}

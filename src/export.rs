@@ -1,0 +1,160 @@
+//! Clipboard access and PNG saving.
+
+use crate::canvas::Dib;
+use crate::lang::tr;
+use crate::log;
+use objc2::AllocAnyThread;
+use objc2_app_kit::*;
+use objc2_foundation::{NSData, NSString};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+/// Puts the picture on the clipboard as PNG, which every program on a Mac takes.
+pub fn copy_image(img: &Dib) -> bool {
+    let t = Instant::now();
+    let mut png = Vec::new();
+    let encoded = encode_png(&mut png, img.pixels(), img.w as u32, img.h as u32, img.density);
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    let ok = encoded.is_ok() && board.setData_forType(Some(&NSData::with_bytes(&png)), unsafe { NSPasteboardTypePNG });
+    log::write(&format!("copy {}x{} ok={ok} {:.1}ms", img.w, img.h, t.elapsed().as_secs_f64() * 1e3));
+    ok
+}
+
+pub fn copy_text(s: &str) -> bool {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    board.setString_forType(&NSString::from_str(s), unsafe { NSPasteboardTypeString })
+}
+
+/// The picture on the clipboard, also when a picture file was copied.
+pub fn paste_image() -> Option<Dib> {
+    let board = NSPasteboard::generalPasteboard();
+    let image = NSImage::initWithPasteboard(NSImage::alloc(), &board)?;
+    // Of several sizes, as in icons, the largest.
+    let rep = image.representations().iter().max_by_key(|r| r.pixelsWide())?;
+    let (w, h) = (rep.pixelsWide(), rep.pixelsHigh());
+    let points = rep.size().width;
+    let picture = unsafe { image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) };
+    if w <= 0 || h <= 0 {
+        // A drawing without pixels, such as a PDF.
+        return Dib::from_image(&*picture?, 2);
+    }
+    let rep = rep.downcast::<NSBitmapImageRep>().ok();
+    let exact = rep.and_then(|r| r.CGImage()).or(picture)?;
+    // Pictures copied from a Retina screen say so through their size in points.
+    let density = if points > 0.0 && w as f64 / points > 1.5 { 2 } else { 1 };
+    Dib::from_image(&exact, density)
+}
+
+/// `density` is noted as the resolution, so Retina pictures open at their size.
+pub fn encode_png(out: impl Write, px: &[u32], w: u32, h: u32, density: i32) -> Result<(), png::EncodingError> {
+    let mut data = vec![0u8; px.len() * 3];
+    for (o, p) in data.chunks_exact_mut(3).zip(px) {
+        o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+    }
+    let mut e = png::Encoder::new(out, w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    e.set_compression(png::Compression::Fast);
+    // 72 or 144 dots per inch, in dots per meter.
+    let ppu = if density == 2 { 5669 } else { 2835 };
+    e.set_pixel_dims(Some(png::PixelDimensions { xppu: ppu, yppu: ppu, unit: png::Unit::Meter }));
+    let mut w = e.write_header()?;
+    w.write_image_data(&data)?;
+    w.finish()
+}
+
+/// File name stem from the current time.
+pub fn stamp() -> String {
+    let t = log::now();
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second, t.milli
+    )
+}
+
+fn write_png(dir: &Path, px: &[u32], w: u32, h: u32, density: i32) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let base = stamp();
+    for n in 0..100 {
+        let name = if n == 0 { format!("{base}.png") } else { format!("{base}-{n}.png") };
+        let path = dir.join(name);
+        // create_new: never overwrite an existing screenshot
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => {
+                let mut b = BufWriter::new(f);
+                encode_png(&mut b, px, w, h, density).map_err(|e| e.to_string())?;
+                b.flush().map_err(|e| e.to_string())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(tr("找不到可用的文件名。", "No free file name was found.").into())
+}
+
+static PENDING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Encodes and writes on a worker thread so the UI never waits; `done` runs there.
+pub fn save(img: &Dib, dir: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
+    let density = img.density;
+    spawn(img, move |px, w, h| write_png(&dir, px, w, h, density), done);
+}
+
+/// Saves to a path the user picked, replacing the file if it exists.
+pub fn save_as(img: &Dib, path: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
+    let density = img.density;
+    let write = move |px: &[u32], w, h| {
+        let mut b = BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
+        encode_png(&mut b, px, w, h, density).map_err(|e| e.to_string())?;
+        b.flush().map_err(|e| e.to_string())?;
+        Ok(path)
+    };
+    spawn(img, write, done);
+}
+
+fn spawn(
+    img: &Dib,
+    write: impl FnOnce(&[u32], u32, u32) -> Result<PathBuf, String> + Send + 'static,
+    done: impl FnOnce(Result<PathBuf, String>) + Send + 'static,
+) {
+    let (px, w, h) = (img.pixels().to_vec(), img.w as u32, img.h as u32);
+    let job = std::thread::spawn(move || {
+        let t = Instant::now();
+        let r = write(&px, w, h);
+        log::write(&format!("save {w}x{h} {r:?} {:.1}ms", t.elapsed().as_secs_f64() * 1e3));
+        done(r);
+    });
+    if let Ok(mut p) = PENDING.lock() {
+        p.retain(|j| !j.is_finished());
+        p.push(job);
+    }
+}
+
+/// Called on exit so a save in progress is not cut off.
+pub fn wait_for_saves() {
+    let jobs = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+    for j in jobs {
+        let _ = j.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_round_trip() {
+        let mut out = Vec::new();
+        encode_png(&mut out, &[0xFF112233, 0x00445566], 2, 1, 2).unwrap();
+        let mut r = png::Decoder::new(&out[..]).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size()];
+        r.next_frame(&mut buf).unwrap();
+        assert_eq!(buf, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    }
+}
