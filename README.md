@@ -48,7 +48,7 @@ Sniparuste from that list and add it again.
 ## Shortcuts
 
 All global hotkeys can be changed in **Settings** from the menu bar icon. It tells you when two of
-them clash or another program uses one, as far as macOS lets it know. <kbd>⌫</kbd> clears a hotkey
+them clash or macOS uses one; it cannot always tell when another program does. <kbd>⌫</kbd> clears a hotkey
 you don't need.
 
 | Global | |

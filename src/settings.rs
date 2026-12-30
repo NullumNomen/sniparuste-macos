@@ -160,7 +160,7 @@ fn remarks(f: &Form, new: bool) {
             (_, Some(n)) => trf!("✗ 与“{}”冲突", "✗ Same as “{}”", names[n]),
             (Some((m, k)), _) if !hotkey::is_free(m, k) => tr("✗ 已被系统或其他程序占用", "✗ Used by macOS or an app").into(),
             _ if new => tr("点击后按下新的组合键", "Click, then press keys").into(),
-            (Some(_), _) => tr("✓ 可用", "✓ Available").into(),
+            (Some(_), _) => tr("✓ 未发现冲突", "✓ No clash found").into(),
             _ => tr("未设置", "Not set").into(),
         });
     }

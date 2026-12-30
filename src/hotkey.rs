@@ -101,7 +101,8 @@ const fn four(s: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*s)
 }
 
-/// Fails if another program holds the key.
+/// Fails if the key is reserved. macOS does not tell when another program has
+/// registered it the usual way: then both get it.
 const EXCLUSIVE: u32 = 1;
 
 thread_local! {
@@ -164,15 +165,15 @@ fn register(id: u32, mods: u32, code: u32, options: u32) -> Option<*mut c_void> 
 }
 
 /// Replaces all hotkeys, numbered from 0; empty ones are left out. Returns the
-/// numbers of those that do not work or that another program uses as well.
+/// numbers of those that do not work or belong to macOS.
 pub fn set(keys: &[&str]) -> Vec<usize> {
     clear();
     let mut failed = Vec::new();
     for (i, k) in keys.iter().enumerate().filter(|k| !k.1.is_empty()) {
         let key = parse(k);
-        let free = key.is_some_and(|(m, c)| is_free(m, c));
+        let system = key.is_some_and(|(m, c)| is_system(m, c));
         let made = key.and_then(|(m, c)| register(i as u32, m, c, 0));
-        if !free || made.is_none() {
+        if system || made.is_none() {
             failed.push(i);
         }
         ACTIVE.with_borrow_mut(|a| a.extend(made));
@@ -188,7 +189,7 @@ pub fn clear() {
     }
 }
 
-/// Whether neither macOS nor another program holds this hotkey.
+/// Whether neither macOS nor another program is known to hold this hotkey.
 pub fn is_free(mods: u32, code: u32) -> bool {
     if is_system(mods, code) {
         return false;
