@@ -4,7 +4,7 @@
 //! `window` receives the input and brings the `Scene` to the screen.
 
 use crate::canvas::*;
-use crate::annot::{Kind, Shape, MIN_BLOCK};
+use crate::annot::{Kind, Shape, Trail, MIN_BLOCK};
 use crate::geom::*;
 use crate::lang::tr;
 use crate::toolbar::{self, Action, Btn, Layout, State, Style, Tool, ACCENT, INK, PANEL, TOOLS};
@@ -159,7 +159,7 @@ pub struct Overlay {
 
 thread_local! {
     /// Color and size carry over to the next screenshot.
-    static STYLE: Cell<Style> = const { Cell::new(Style { color: toolbar::COLORS[0], size: toolbar::PRESETS[1], ellipse: false, brush: true }) };
+    static STYLE: Cell<Style> = const { Cell::new(Style { color: toolbar::COLORS[0], size: toolbar::PRESETS[1], ellipse: false, hide: Kind::Smear }) };
 }
 
 impl Overlay {
@@ -494,6 +494,7 @@ impl Overlay {
         if s.kind == Kind::Text {
             s.remeasure();
         }
+        s.follow(&self.shot);
         let b = s.bounds();
         self.redraw(R::new(a.l.min(b.l), a.t.min(b.t), a.r.max(b.r), a.b.max(b.b)));
     }
@@ -507,6 +508,7 @@ impl Overlay {
         self.scale
             * match kind {
                 Kind::Mosaic | Kind::Smear => (3.5 + 1.6 * n).max(MIN_BLOCK),
+                Kind::Smudge => 16.0 + 2.2 * n,
                 Kind::Text => 8.0 + 2.0 * n,
                 Kind::Number => 7.0 + n,
                 _ => n / 2.0,
@@ -522,8 +524,7 @@ impl Overlay {
             Tool::Shape => Kind::Rect,
             Tool::Arrow => Kind::Arrow,
             Tool::Pen => Kind::Pen,
-            Tool::Mosaic if self.style.brush => Kind::Smear,
-            Tool::Mosaic => Kind::Mosaic,
+            Tool::Mosaic => self.style.hide,
             Tool::Text => Kind::Text,
             Tool::Number => Kind::Number,
         };
@@ -537,7 +538,9 @@ impl Overlay {
             text: if kind == Kind::Number { n.to_string() } else { String::new() },
             extent: (0, 0),
             zoom: 1.0,
+            trail: Trail::default(),
         };
+        s.follow(&self.shot);
         if kind == Kind::Text {
             s.remeasure();
             s.pts[0].1 -= s.extent.1 / 2; // the click marks the middle of the line
@@ -557,11 +560,14 @@ impl Overlay {
         self.marked = 0;
         let Some(s) = self.live.take() else { return };
         let area = s.bounds();
+        let same = s.kind == Kind::Smudge; // and slow to draw again
         if !s.is_stray() {
             self.shapes.push(s);
             self.undone.clear();
         }
-        self.redraw(area);
+        if !same {
+            self.redraw(area);
+        }
         self.refresh_bar();
     }
 
@@ -652,7 +658,7 @@ impl Overlay {
             Btn::Redo => self.redo(),
             Btn::Act(a) => return Some(a),
             Btn::Ellipse(ellipse) => self.set_style(Style { ellipse, ..style }),
-            Btn::Brush(brush) => self.set_style(Style { brush, ..style }),
+            Btn::Hide(hide) => self.set_style(Style { hide, ..style }),
             Btn::Size(i) => self.set_style(Style { size: toolbar::PRESETS[i], ..style }),
             Btn::Color(color) => self.set_style(Style { color, ..style }),
         }
@@ -742,7 +748,10 @@ impl Overlay {
                 let q = (p.0.clamp(s.l, s.r - 1), p.1.clamp(s.t, s.b - 1));
                 if let Some(l) = self.live.as_mut().filter(|l| l.is_stroke()) {
                     // Only the end of the stroke changes, however long it is.
-                    if l.pts.last() != Some(&q) {
+                    if l.pts.last() == Some(&q) {
+                    } else if l.kind == Kind::Smudge {
+                        self.smudge_to(q);
+                    } else {
                         l.pts.push(q);
                         let area = l.tail();
                         self.redraw(area);
@@ -762,6 +771,13 @@ impl Overlay {
         }
     }
 
+    fn smudge_to(&mut self, p: (i32, i32)) {
+        if let (Some(l), Some(w)) = (&mut self.live, &mut self.work) {
+            let area = l.smudge_to(p, &mut w.d, w.at, &self.shot);
+            self.work_changed(&[area]);
+        }
+    }
+
     pub fn mouse_up(&mut self, p: (i32, i32)) {
         self.mouse_move(p);
         match self.mode {
@@ -772,6 +788,11 @@ impl Overlay {
                 self.update(Mode::Selected, Some(t));
             }
             Mode::Drawing => {
+                // The end of a smudge has to hide as much as the rest.
+                let end = self.live.as_ref().filter(|l| l.kind == Kind::Smudge).map(|l| l.pts[l.pts.len() - 1]);
+                if let Some(q) = end {
+                    self.smudge_to(q);
+                }
                 self.mode = Mode::Selected;
                 self.commit();
             }
@@ -960,9 +981,11 @@ pub fn exercise(o: &mut Overlay) -> String {
     o.press(color(3));
     drag(o, &[(700, 1300), (850, 1050), (1000, 1300), (1150, 1050), (1300, 1300)]);
     o.press(Btn::Tool(Tool::Mosaic));
-    o.press(Btn::Brush(false));
+    o.press(Btn::Hide(Kind::Mosaic));
     drag(o, &[(1400, 1050), (2000, 1180)]);
-    o.press(Btn::Brush(true));
+    o.press(Btn::Hide(Kind::Smudge));
+    drag(o, &[(700, 1480), (1000, 1430), (1300, 1500)]);
+    o.press(Btn::Hide(Kind::Smear));
     drag(o, &[(1430, 1300), (1700, 1240), (1970, 1330)]);
     o.press(Btn::Tool(Tool::Text));
     o.press(color(5));
@@ -988,12 +1011,12 @@ pub fn exercise(o: &mut Overlay) -> String {
         o.mouse_down((x, 1400));
         o.mouse_up((x, 1400));
     }
-    if o.shapes.len() != 10 || o.shapes[9].text != "3" {
+    if o.shapes.len() != 11 || o.shapes[10].text != "3" {
         bad.push("shape count");
     }
     let all = |o: &Overlay| o.work.as_ref().map(|w| w.d.pixels().iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>());
     let done = all(o);
-    for _ in 0..10 {
+    for _ in 0..11 {
         o.press(Btn::Undo);
     }
     let area = o.work.as_ref().map(Work::area).unwrap_or_default();
@@ -1001,15 +1024,15 @@ pub fn exercise(o: &mut Overlay) -> String {
     if !o.shapes.is_empty() || all(o) != Some(shot) {
         bad.push("undo restores the screenshot");
     }
-    for _ in 0..10 {
+    for _ in 0..11 {
         o.press(Btn::Redo);
     }
-    if o.shapes.len() != 10 || all(o) != done {
+    if o.shapes.len() != 11 || all(o) != done {
         bad.push("redo restores the drawing");
     }
     o.mouse_down((20, 20)); // outside: must not discard the work
     o.mouse_up((20, 20));
-    if o.shapes.len() != 10 || o.mode != Mode::Selected {
+    if o.shapes.len() != 11 || o.mode != Mode::Selected {
         bad.push("click outside keeps the drawing");
     }
     // The wheel: whole notches, split notches, limits, and during a stroke.
@@ -1026,24 +1049,36 @@ pub fn exercise(o: &mut Overlay) -> String {
     if (low, o.style.size) != (1, toolbar::MAX_SIZE) {
         bad.push("wheel limits");
     }
-    o.press(Btn::Size(1));
-    o.mouse_down((900, 800));
-    for i in 1..60 {
-        o.mouse_move((900 + i * 10, 800 + i % 7 * 9));
-        if i % 6 == 0 {
-            o.scroll(if i < 30 { 360 } else { -480 });
+    for hide in [None, Some(Kind::Smudge)] {
+        if let Some(k) = hide {
+            o.press(Btn::Tool(Tool::Mosaic));
+            o.press(Btn::Hide(k));
+        }
+        o.press(Btn::Size(1));
+        o.mouse_down((900, 800));
+        for i in 1..60 {
+            o.mouse_move((900 + i * 10, 800 + i % 7 * 9));
+            if i % 6 == 0 {
+                o.scroll(if i < 30 { 360 } else { -480 });
+            }
+        }
+        let live = all(o);
+        o.redraw(o.shot.bounds());
+        if live != all(o) {
+            bad.push("wheel during a stroke");
+        }
+        o.mouse_up((1490, 800));
+        let end = all(o);
+        o.redraw(o.shot.bounds());
+        if end != all(o) {
+            bad.push("the finished stroke");
+        }
+        o.press(Btn::Undo);
+        if all(o) != done {
+            bad.push("undo after wheel");
         }
     }
-    let live = all(o);
-    o.redraw(o.shot.bounds());
-    if live != all(o) {
-        bad.push("wheel during a stroke");
-    }
-    o.mouse_up((1490, 800));
-    o.press(Btn::Undo);
-    if all(o) != done {
-        bad.push("undo after wheel");
-    }
+    o.press(Btn::Hide(Kind::Smear));
     o.press(Btn::Size(1));
     o.press(Btn::Tool(Tool::Shape));
     o.mouse_move((1000, 700));
@@ -1181,10 +1216,12 @@ pub fn edges_of(shot: &Dib) -> String {
 }
 
 /// A long scribble, as with a fast mouse: time per step early and late.
-pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
+pub fn scribble(o: &mut Overlay, tool: Tool, hide: Kind) -> String {
+    let old = o.style;
     if o.tool != Some(tool) {
         o.press(Btn::Tool(tool));
     }
+    o.press(Btn::Hide(hide));
     let at = |i: i32| {
         let a = i as f32 * 0.05;
         (1800 + (a.cos() * (200.0 + i as f32 * 0.3)) as i32, 1100 + (a.sin() * 500.0) as i32)
@@ -1197,13 +1234,15 @@ pub fn scribble(o: &mut Overlay, tool: Tool) -> String {
         ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
     let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-    let line = format!("{tool:?} stroke of 2000 points: first 100 avg {:.2}ms, last 100 avg {:.2}ms", avg(&ms[..100]), avg(&ms[1900..]));
+    let kind = o.live.as_ref().map(|s| s.kind);
+    let line = format!("{kind:?} stroke of 2000 points: first 100 avg {:.2}ms, last 100 avg {:.2}ms", avg(&ms[..100]), avg(&ms[1900..]));
     let px = |o: &Overlay| o.work.as_ref().map(|w| w.d.pixels().iter().map(|p| p & 0xFF_FFFF).collect::<Vec<_>>());
     let stepwise = px(o);
     o.redraw(o.shot.bounds());
     let same = stepwise == px(o);
     o.mouse_up(at(2000));
     o.press(Btn::Undo);
+    o.set_style(old);
     format!("{line}, matches full redraw={same}")
 }
 
@@ -1242,7 +1281,7 @@ mod tests {
             match dice(12) {
                 0..=3 => {
                     o.tool = Some(TOOLS[dice(6) as usize]);
-                    o.style = Style { ellipse: dice(2) == 0, brush: dice(2) == 0, size: 1 + dice(20), ..o.style };
+                    o.style = Style { ellipse: dice(2) == 0, hide: [Kind::Mosaic, Kind::Smear, Kind::Smudge][dice(3) as usize], size: 1 + dice(20), ..o.style };
                     drag(&mut o, p, q);
                     o.type_text("字 Ab", false);
                 }

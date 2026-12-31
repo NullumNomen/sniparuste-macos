@@ -1,6 +1,7 @@
 //! `--selftest <dir>`: runs the real drawing and window code on a made-up
 //! screen, writing timings and pictures. Needs no permission.
 
+use crate::annot::Kind;
 use crate::canvas::Dib;
 use crate::geom::R;
 use crate::lang::{self, Language};
@@ -123,8 +124,8 @@ pub fn run(dir: &str) {
             let _ = writeln!(out, "  {}", overlay::exercise(&mut o));
             show(&o, "annotated");
             if dim {
-                for tool in [Tool::Pen, Tool::Mosaic] {
-                    let _ = writeln!(out, "  {}", overlay::scribble(&mut o, tool));
+                for (tool, hide) in [(Tool::Pen, Kind::Smear), (Tool::Mosaic, Kind::Smear), (Tool::Mosaic, Kind::Smudge)] {
+                    let _ = writeln!(out, "  {}", overlay::scribble(&mut o, tool, hide));
                 }
                 let _ = writeln!(out, "  {}", overlay::shift(&mut o));
                 show(&o, "moved");

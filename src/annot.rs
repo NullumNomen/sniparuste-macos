@@ -17,15 +17,125 @@ pub enum Kind {
     Mosaic,
     /// Mosaic painted along a freehand stroke.
     Smear,
+    /// Colors dragged along a freehand stroke, with soft edges.
+    Smudge,
     Text,
     Number,
+}
+
+/// One dab of the smudge brush.
+#[derive(Clone, Copy, Debug)]
+struct Dab {
+    at: (i32, i32),
+    color: u32,
+}
+
+/// The dabs of a smudge. They depend only on the untouched screenshot and the
+/// points so far, so that new points never change what is there already.
+#[derive(Clone, Debug, Default)]
+pub struct Trail {
+    dabs: Vec<Dab>,
+    /// The brush radius and the number of points this was made for.
+    size: f32,
+    used: usize,
+    /// The color on the brush, and the way to go until the next dab.
+    color: Option<[f32; 3]>,
+    left: f32,
+}
+
+impl Trail {
+    fn dab(&mut self, shot: &Dib, p: P) {
+        let at = (p.0.round() as i32, p.1.round() as i32);
+        if let Some(c) = average(shot, &R::from_points(at, at).inflate((self.size * 0.7) as i32)) {
+            let old = self.color.unwrap_or(c);
+            self.color = Some([0, 1, 2].map(|i| old[i] + (c[i] - old[i]) * 0.15));
+        }
+        let c = self.color.unwrap_or_default().map(|v| v.round() as u32);
+        self.dabs.push(Dab { at, color: c[0] << 16 | c[1] << 8 | c[2] });
+    }
+
+    fn extend(&mut self, shot: &Dib, pts: &[(i32, i32)], size: f32) {
+        if self.size != size || self.used > pts.len() {
+            *self = Trail { size, ..Trail::default() };
+        }
+        let step = (size / 8.0).max(0.5);
+        for i in self.used..pts.len() {
+            let b = (pts[i].0 as f32, pts[i].1 as f32);
+            if i == 0 {
+                // Enough for a single click to hide what is there.
+                (0..8).for_each(|_| self.dab(shot, b));
+                self.left = step;
+                continue;
+            }
+            if pts[i] == pts[i - 1] {
+                // The end of a stroke, which has to hide as much as the rest.
+                // In the same color, or the shape of the brush would show.
+                let last = self.dabs[self.dabs.len() - 1];
+                self.dabs.extend([Dab { at: pts[i], ..last }; 4]);
+                continue;
+            }
+            let a = (pts[i - 1].0 as f32, pts[i - 1].1 as f32);
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            let mut t = self.left;
+            while t <= len {
+                self.dab(shot, (a.0 + (b.0 - a.0) * t / len, a.1 + (b.1 - a.1) * t / len));
+                t += step;
+            }
+            self.left = t - len;
+        }
+        self.used = pts.len();
+    }
+}
+
+/// The average color of the part of `area` that there is.
+fn average(shot: &Dib, area: &R) -> Option<[f32; 3]> {
+    let r = area.intersect(&shot.bounds());
+    if r.is_empty() {
+        return None;
+    }
+    let (w, px, mut sum) = (shot.w as usize, shot.pixels(), [0u64; 3]);
+    for y in r.t..r.b {
+        let mut line = [0u32; 3];
+        for p in &px[y as usize * w + r.l as usize..][..r.w() as usize] {
+            line[0] += p >> 16 & 0xFF;
+            line[1] += p >> 8 & 0xFF;
+            line[2] += p & 0xFF;
+        }
+        (0..3).for_each(|i| sum[i] += line[i] as u64);
+    }
+    Some(sum.map(|s| s as f32 / (r.w() * r.h()) as f32))
+}
+
+/// Draws dabs with a flat middle and a soft edge. The middle has to be strong
+/// enough that nothing remains after one pass of the brush.
+fn draw_dabs(d: &mut Dib, at: (i32, i32), dabs: &[Dab], size: f32, clip: &R) {
+    let (w, reach, k) = (d.w as usize, size.ceil() as i32, 1.0 / (size * size));
+    let px = d.pixels_mut();
+    for b in dabs {
+        let r = R::from_points(b.at, b.at).inflate(reach).intersect(clip);
+        if r.is_empty() {
+            continue;
+        }
+        let (rb, g) = (b.color & 0xFF00FF, b.color & 0xFF00);
+        for y in r.t..r.b {
+            let dy = (y - b.at.1) as f32;
+            let row = &mut px[(y - at.1) as usize * w + (r.l - at.0) as usize..][..r.w() as usize];
+            for (i, p) in row.iter_mut().enumerate() {
+                let dx = (r.l + i as i32 - b.at.0) as f32;
+                let e = ((1.0 - (dx * dx + dy * dy) * k) * 1.2).clamp(0.0, 1.0);
+                let a = (e * e * (3.0 - 2.0 * e) * 128.0 + 0.5) as u32;
+                let n = 256 - a;
+                *p = ((*p & 0xFF00FF) * n + rb * a + 0x800080) >> 8 & 0xFF00FF | ((*p & 0xFF00) * n + g * a + 0x8000) >> 8 & 0xFF00;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Shape {
     pub kind: Kind,
     pub color: u32,
-    /// Line width, font height, number radius or mosaic block, by kind.
+    /// Line width, font height, number or smudge radius or mosaic block, by kind.
     pub size: f32,
     pub pts: Vec<(i32, i32)>,
     pub text: String,
@@ -33,6 +143,8 @@ pub struct Shape {
     pub extent: (i32, i32),
     /// Grows with the picture; 1 as drawn.
     pub zoom: f32,
+    /// Only for a smudge; kept up to date by `follow`.
+    pub trail: Trail,
 }
 
 /// Coverage of one shape; overlapping parts never blend twice.
@@ -226,16 +338,36 @@ fn mosaic(d: &mut Dib, at: (i32, i32), shot: &Dib, area: &R, block: i32, mask: O
 impl Shape {
     /// Follows the mouse freely instead of spanning two points.
     pub fn is_stroke(&self) -> bool {
-        matches!(self.kind, Kind::Pen | Kind::Smear)
+        matches!(self.kind, Kind::Pen | Kind::Smear | Kind::Smudge)
     }
 
     /// How far the drawing reaches from the points of a stroke.
     fn reach(&self) -> f32 {
-        if self.kind == Kind::Smear {
-            self.size * 1.5
-        } else {
-            self.size / 2.0
+        match self.kind {
+            Kind::Smear => self.size * 1.5,
+            Kind::Smudge => self.size,
+            _ => self.size / 2.0,
         }
+    }
+
+    /// Lets the smudge catch up with its points and its size.
+    pub fn follow(&mut self, shot: &Dib) {
+        if self.kind == Kind::Smudge {
+            self.trail.extend(shot, &self.pts, self.size);
+        }
+    }
+
+    /// Adds a point to a smudge and draws only what is new, which costs the
+    /// same however long the stroke is. Returns the area that changed.
+    pub fn smudge_to(&mut self, p: (i32, i32), d: &mut Dib, at: (i32, i32), shot: &Dib) -> R {
+        let from = self.pts[self.pts.len() - 1];
+        self.pts.push(p);
+        let old = self.trail.dabs.len();
+        self.follow(shot);
+        let area = R::new(from.0.min(p.0), from.1.min(p.1), from.0.max(p.0) + 1, from.1.max(p.1) + 1);
+        let area = area.inflate(self.size as i32 + 2).intersect(&d.bounds().offset(at.0, at.1));
+        draw_dabs(d, at, &self.trail.dabs[old..], self.size, &area);
+        area
     }
 
     /// The only area that changes when a point is added to a stroke: the curve
@@ -284,7 +416,7 @@ impl Shape {
     /// The same on a picture `k` times as large. What a mosaic hides stays
     /// hidden: its blocks do not get too fine and its area rounds outwards.
     pub fn scaled(&self, k: f32) -> Shape {
-        let mut s = Shape { size: self.size * k, zoom: self.zoom * k, ..self.clone() };
+        let mut s = Shape { size: self.size * k, zoom: self.zoom * k, trail: Trail::default(), ..self.clone() };
         for p in &mut s.pts {
             let at = |v: i32| ((v as f32 + 0.5) * k).floor() as i32;
             *p = (at(p.0), at(p.1));
@@ -310,7 +442,7 @@ impl Shape {
     pub fn is_stray(&self) -> bool {
         let (a, b) = (self.pts[0], self.pts[self.pts.len() - 1]);
         match self.kind {
-            Kind::Pen | Kind::Smear | Kind::Number => false,
+            Kind::Pen | Kind::Smear | Kind::Smudge | Kind::Number => false,
             Kind::Text => self.text.trim().is_empty(),
             _ => (a.0 - b.0).abs().max((a.1 - b.1).abs()) < 4,
         }
@@ -334,6 +466,15 @@ impl Shape {
         match self.kind {
             Kind::Mosaic => return mosaic(d, at, shot, &area, self.size as i32, None),
             Kind::Text => return self.draw_text(d, at, clip, &self.text, self.color, None),
+            Kind::Smudge => {
+                let t = &self.trail;
+                if t.used == self.pts.len() && t.size == self.size {
+                    return draw_dabs(d, at, &t.dabs, self.size, &area);
+                }
+                let mut t = Trail::default();
+                t.extend(shot, &self.pts, self.size);
+                return draw_dabs(d, at, &t.dabs, self.size, &area);
+            }
             _ => {}
         }
         let mut m = Mask::new(area);
@@ -356,7 +497,7 @@ impl Shape {
                 m.polygon(&[b, (base.0 - uy * s, base.1 + ux * s), (base.0 + uy * s, base.1 - ux * s)]);
             }
             Kind::Number => m.line(a, a, self.size),
-            Kind::Mosaic | Kind::Text => {}
+            Kind::Mosaic | Kind::Smudge | Kind::Text => {}
         }
         if self.kind == Kind::Smear {
             return mosaic(d, at, shot, &area, self.size as i32, Some(&m));
@@ -388,7 +529,7 @@ mod tests {
     use super::*;
 
     fn shape(kind: Kind, pts: &[(i32, i32)], size: f32) -> Shape {
-        let mut s = Shape { kind, color: 0xFF0000, size, pts: pts.to_vec(), text: "7".into(), extent: (0, 0), zoom: 1.0 };
+        let mut s = Shape { kind, color: 0xFF0000, size, pts: pts.to_vec(), text: "7".into(), extent: (0, 0), zoom: 1.0, trail: Trail::default() };
         s.remeasure();
         s
     }
@@ -409,6 +550,7 @@ mod tests {
             shape(Kind::Pen, &[(5, 5), (60, 80), (90, 20), (190, 150)], 7.0),
             shape(Kind::Mosaic, &[(33, 41), (97, 88)], 10.0),
             shape(Kind::Smear, &[(40, 130), (90, 70), (170, 60)], 8.0),
+            shape(Kind::Smudge, &[(30, 30), (80, 50), (60, 110)], 21.0),
             shape(Kind::Text, &[(70, 60)], 24.0),
             shape(Kind::Number, &[(120, 120)], 14.0),
         ]
@@ -482,6 +624,64 @@ mod tests {
         assert!(colors.len() <= 80);
     }
 
+    /// Text and stripes at full contrast must vanish under one quick pass, and
+    /// under a click; small differences are where blending could get stuck.
+    #[test]
+    fn smudge_hides_text_and_stripes() {
+        for (size, stripes) in [(18.2f32, 0), (33.6, 0), (33.6, 2), (33.6, 5), (67.2, 12), (18.2, 3)] {
+            let mut shot = Dib::new(700, 200).unwrap();
+            for (i, p) in shot.pixels_mut().iter_mut().enumerate() {
+                *p = if stripes > 0 && i % 700 / stripes % 2 == 0 { 0 } else { 0xFFFFFF };
+            }
+            if stripes == 0 {
+                unsafe { text_block(shot.dc, &Font::new(26), (60, 85), "110101199003078888 身份证号码 Secret 42", 0) };
+            }
+            for pts in [vec![(60, 100), (350, 101), (640, 100), (640, 100)], vec![(350, 100)]] {
+                let mut d = shot.copy().unwrap();
+                shape(Kind::Smudge, &pts, size).draw(&mut d, &shot, &shot.bounds());
+                let core = (size * 0.4) as i32;
+                let (l, r) = (pts[0].0 - core, pts[pts.len() - 1].0 + core);
+                // The color may drift slowly along the stroke, not across it
+                // and not from one pixel to the next.
+                let luma = |x, y| (d.get(x, y).unwrap() >> 8 & 0xFF) as i32;
+                let mut worst = 0;
+                for x in l..r - 4 {
+                    let v = (100 - core..100 + core).flat_map(|y| [luma(x, y), luma(x + 4, y)]);
+                    let (lo, hi) = v.fold((255, 0), |a, v| (a.0.min(v), a.1.max(v)));
+                    worst = worst.max(hi - lo);
+                }
+                assert!(worst < 12, "radius {size}, stripes {stripes}, {} points: {worst}", pts.len());
+            }
+        }
+    }
+
+    /// Point by point, as while drawing, or all at once: the same pixels.
+    #[test]
+    fn smudge_grows_without_changing() {
+        let shot = noise();
+        let (at, part) = ((10, 20), R::new(10, 20, 190, 150));
+        let mut d = shot.crop(&part).unwrap();
+        let mut s = shape(Kind::Smudge, &[(50, 50)], 19.0);
+        s.follow(&shot);
+        s.draw_at(&mut d, at, &shot, &part);
+        for i in 0..200 {
+            let a = i as f32 * 0.3;
+            let before = d.copy().unwrap();
+            let r = s.smudge_to((100 + (a.cos() * 80.0) as i32, 80 + (a.sin() * i as f32 * 0.4) as i32), &mut d, at, &shot);
+            for y in part.t..part.b {
+                for x in part.l..part.r {
+                    let q = (x - at.0, y - at.1);
+                    assert!(r.contains((x, y)) || d.get(q.0, q.1) == before.get(q.0, q.1));
+                }
+            }
+        }
+        let mut whole = shot.copy().unwrap();
+        s.trail = Trail::default();
+        s.draw(&mut whole, &shot, &shot.bounds());
+        let whole = whole.crop(&part).unwrap();
+        assert!(d.pixels().iter().zip(whole.pixels()).all(|(a, b)| (a ^ b) & 0xFF_FFFF == 0));
+    }
+
     /// The text tool starts out empty; that must be harmless.
     #[test]
     fn empty_text_draws_nothing() {
@@ -500,7 +700,7 @@ mod tests {
     fn off_screen_and_tiny_shapes_are_safe() {
         let shot = noise();
         let mut d = shot.crop(&shot.bounds()).unwrap();
-        for k in [Kind::Rect, Kind::Ellipse, Kind::Arrow, Kind::Pen, Kind::Mosaic, Kind::Smear, Kind::Text, Kind::Number] {
+        for k in [Kind::Rect, Kind::Ellipse, Kind::Arrow, Kind::Pen, Kind::Mosaic, Kind::Smear, Kind::Smudge, Kind::Text, Kind::Number] {
             for p in [[(-50, -50), (300, 300)], [(0, 0), (0, 0)], [(199, 159), (199, 159)], [(900, 900), (950, 950)]] {
                 shape(k, &p, 9.0).draw(&mut d, &shot, &shot.bounds());
             }

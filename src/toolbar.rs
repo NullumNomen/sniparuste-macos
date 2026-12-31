@@ -1,6 +1,6 @@
 //! Layout, icons and drawing of the selection toolbar.
 
-use crate::annot::{ellipse, Mask};
+use crate::annot::{ellipse, Kind, Mask};
 use crate::canvas::*;
 use crate::geom::R;
 use crate::lang::tr;
@@ -41,8 +41,8 @@ pub enum Btn {
     Redo,
     Act(Action),
     Ellipse(bool),
-    /// Mosaic by brushing (true) or by dragging a rectangle.
-    Brush(bool),
+    /// How to hide things: Smear, Mosaic or Smudge.
+    Hide(Kind),
     Size(usize),
     Color(u32),
 }
@@ -65,8 +65,9 @@ impl Btn {
             Btn::Act(Action::Run(i)) => plugin::active().get(i).map_or("", |p| p.label()),
             Btn::Ellipse(false) => tr("矩形", "Rectangle"),
             Btn::Ellipse(true) => tr("椭圆", "Ellipse"),
-            Btn::Brush(true) => tr("涂抹", "Brush"),
-            Btn::Brush(false) => tr("框选", "Area"),
+            Btn::Hide(Kind::Smear) => tr("方块画笔", "Block brush"),
+            Btn::Hide(Kind::Smudge) => tr("涂抹", "Smudge"),
+            Btn::Hide(_) => tr("框选", "Area"),
             Btn::Size(0) => tr("小", "Small"),
             Btn::Size(1) => tr("中", "Medium"),
             Btn::Size(_) => tr("大", "Large"),
@@ -85,7 +86,7 @@ pub struct Style {
     /// 1 to MAX_SIZE; each tool turns it into its own measure.
     pub size: i32,
     pub ellipse: bool,
-    pub brush: bool,
+    pub hide: Kind,
 }
 
 #[derive(Clone, Copy)]
@@ -135,7 +136,7 @@ pub fn layout(tool: Option<Tool>, scale: f32, plugins: usize) -> Layout {
             row(&mut x, y, cell, &[Btn::Ellipse(false), Btn::Ellipse(true)], false);
         }
         if t == Tool::Mosaic {
-            row(&mut x, y, cell, &[Btn::Brush(true), Btn::Brush(false)], false);
+            row(&mut x, y, cell, &[Kind::Smear, Kind::Mosaic, Kind::Smudge].map(Btn::Hide), false);
         }
         let colored = t != Tool::Mosaic;
         row(&mut x, y, cell, &[0, 1, 2].map(Btn::Size), !colored);
@@ -160,7 +161,7 @@ pub fn draw(l: &Layout, s: &State, scale: f32) -> Option<Dib> {
         let on = match *b {
             Btn::Tool(t) => s.tool == Some(t),
             Btn::Ellipse(e) => s.style.ellipse == e,
-            Btn::Brush(b) => s.style.brush == b,
+            Btn::Hide(k) => s.style.hide == k,
             Btn::Size(i) => s.style.size == PRESETS[i],
             Btn::Color(c) => s.style.color == c,
             _ => false,
@@ -247,7 +248,7 @@ fn icon(d: &mut Dib, r: &R, b: Btn, ink: u32, scale: f32) {
             }
         }
         Btn::Ellipse(false) => path(&square(4.0, 6.0, 20.0, 18.0)),
-        Btn::Brush(false) => {
+        Btn::Hide(Kind::Mosaic) => {
             // A dashed rectangle.
             for (a, b) in [(4.0, 8.0), (10.5, 13.5), (16.0, 20.0)] {
                 path(&[(a, 5.0), (b, 5.0)]);
@@ -258,10 +259,19 @@ fn icon(d: &mut Dib, r: &R, b: Btn, ink: u32, scale: f32) {
                 path(&[(20.0, a), (20.0, b)]);
             }
         }
-        Btn::Brush(true) => {
+        Btn::Hide(Kind::Smudge) => {
+            // A dab that leaves streaks.
+            for (y, x) in [(7.5, 8.0), (12.0, 3.5), (16.5, 6.0)] {
+                path(&[(x, y), (15.0, y)]);
+            }
+            let p = at(16.0, 12.0);
+            m.line(p, p, 5.0 * u);
+        }
+        Btn::Hide(Kind::Smear) => {
             let p: Vec<_> = [(5.5, 16.0), (9.0, 8.0), (14.5, 16.0), (18.5, 8.0)].map(|q| at(q.0, q.1)).into();
             m.path(&p, 2.4 * scale);
         }
+        Btn::Hide(_) => {}
         Btn::Ellipse(true) => path(&ellipse((12.0, 12.0), 8.5, 6.5)),
         Btn::Size(i) => m.line(c, c, [2.5, 4.5, 7.0][i.min(2)] * scale),
         Btn::Color(color) => {
