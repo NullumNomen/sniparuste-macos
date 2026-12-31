@@ -890,7 +890,7 @@ pub fn exercise(img: Dib, at: CGPoint) -> String {
     // Drawing on a pin with an effect, shown at a third of its size.
     let id = create(make(0x204060), at);
     command(id, INVERT);
-    let line = Shape { kind: Kind::Rect, color: 0xFF0000, size: 2.0, pts: vec![(3, 3), (15, 9)], text: String::new(), extent: (0, 0), zoom: 1.0 };
+    let line = Shape { kind: Kind::Rect, color: 0xFF0000, size: 2.0, pts: vec![(3, 3), (15, 9)], text: String::new(), extent: (0, 0), zoom: 1.0, trail: Default::default() };
     check("drawing works", draw_on(id, &[line], 20));
     let now = with(id, |p| (p.img.get(0, 0).map(|c| c & 0xFF_FFFF), p.img.get(28, 10).map(|c| c & 0xFF_FFFF), p.state.invert, p.fx.is_none()));
     check("drawing keeps its color", now == Some((Some(0xDFBF9F), Some(0xFF0000), false, true)));

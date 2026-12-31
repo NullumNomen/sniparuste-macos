@@ -23,7 +23,7 @@ It is new: so far it has run on one Mac, with macOS 27 and a single display that
 - 🧲 **Snap** – windows, panels, buttons and anything else that looks like a box light up under the cursor. Click to take one, scroll for a larger or smaller one.
 - ⚡ **Drag to pin** – hold <kbd>⌥</kbd> and drag to pin an area at once, or click to pin a whole window. <kbd>⌃</kbd> and <kbd>⌘</kbd> work too, or turn it off.
 - 📌 **Pin** – float any snip above other windows. Zoom, fade, rotate, flip, invert.
-- ✏️ **Annotate** – snips, and pins too with <kbd>Space</kbd>: shapes, arrows, pen, mosaic, text and numbered markers, with undo and redo.
+- ✏️ **Annotate** – snips, and pins too with <kbd>Space</kbd>: shapes, arrows, pen, mosaic, smudge brush, text and numbered markers, with undo and redo.
 - 🎨 **Pick colors** – a magnifier shows the pixel under the cursor; press <kbd>C</kbd> to copy its hex code.
 - ↩️ **Restore** – pins return after a restart, right where they were. Closed one by mistake? Bring it back from the menu.
 - 🧩 **Plugins** – add text recognition only if you want it. See [Plugins](#plugins).
@@ -100,8 +100,9 @@ the Finder. Choose another key in Settings if you need them.
 </details>
 
 > [!TIP]
-> To hide passwords or ID numbers, use the largest mosaic size or cover them with a solid
-> shape. Text under fine mosaic can sometimes be reconstructed.
+> To hide passwords or ID numbers, cover them with a solid shape. Text under fine mosaic can
+> sometimes be reconstructed. The smudge brush suits faces and names; its soft edge lets a
+> little of the original through, so brush well beyond what you want to hide.
 
 ## Plugins
 

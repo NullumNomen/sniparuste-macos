@@ -61,6 +61,7 @@ pub(crate) use trf;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annot::Kind;
     use crate::canvas::{measure, Font};
     use crate::toolbar::{Action, Btn, Tool, TOOLS};
 
@@ -77,7 +78,7 @@ mod tests {
         hints.extend([Action::Cancel, Action::Save, Action::Pin, Action::Copy].map(Btn::Act));
         hints.extend([Btn::Undo, Btn::Redo, Btn::Color(0)]);
         hints.extend([false, true].map(Btn::Ellipse));
-        hints.extend([false, true].map(Btn::Brush));
+        hints.extend([Kind::Smear, Kind::Mosaic, Kind::Smudge].map(Btn::Hide));
         hints.extend([0, 1, 2].map(Btn::Size));
         for (l, arrow) in [(Language::En, "Arrow  2"), (Language::Zh, "箭头  2")] {
             apply(l);
