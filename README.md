@@ -100,8 +100,8 @@ the Finder. Choose another key in Settings if you need them.
 </details>
 
 > [!TIP]
-> To hide passwords or ID numbers, cover them with a solid shape. Text under fine mosaic can
-> sometimes be reconstructed. The smudge brush suits faces and names; its soft edge lets a
+> To hide passwords or ID numbers, drag a mosaic area over them at the largest size (scroll up).
+> Text under fine mosaic can sometimes be reconstructed. The smudge brush suits faces and names; its soft edge lets a
 > little of the original through, so brush well beyond what you want to hide.
 
 ## Plugins
