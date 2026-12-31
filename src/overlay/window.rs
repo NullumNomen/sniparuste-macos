@@ -15,7 +15,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::*;
 use objc2_quartz_core::{CALayer, CATransaction};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Side of the squares in which the annotated picture reaches the screen.
 const TILE: i32 = 256;
@@ -157,9 +157,13 @@ impl Pane {
             self.work.setBounds(self.at(&sel));
         }
         if o.work.is_none() {
-            for (_, t) in self.tiles.take() {
-                t.removeFromSuperlayer();
-            }
+            self.clear();
+        }
+    }
+
+    fn clear(&self) {
+        for (_, t) in self.tiles.take() {
+            t.removeFromSuperlayer();
         }
     }
 
@@ -203,18 +207,31 @@ impl Overlay {
         at_once(|| self.view.panes.iter().for_each(|p| set_picture(&p.bar, &self.bar)));
     }
 
-    /// Hands over the annotated picture within `r`.
-    pub(super) fn work_changed(&self, r: R) {
+    /// Hands over the annotated picture within `areas`.
+    pub(super) fn work_changed(&self, areas: &[R]) {
         let Some(work) = self.work.as_ref().filter(|_| !self.view.panes.is_empty()) else { return };
-        at_once(|| {
+        let all = work.area();
+        let mut tiles = HashSet::new();
+        for r in areas.iter().map(|r| r.intersect(&all)).filter(|r| !r.is_empty()) {
             for y in r.t.div_euclid(TILE)..=(r.b - 1).div_euclid(TILE) {
-                for x in r.l.div_euclid(TILE)..=(r.r - 1).div_euclid(TILE) {
-                    let tile = R::new(x * TILE, y * TILE, (x + 1) * TILE, (y + 1) * TILE).intersect(&work.bounds());
-                    if let Some(d) = work.crop(&tile) {
-                        self.view.panes.iter().for_each(|p| p.set_tile((x, y), &tile, &d));
-                    }
+                tiles.extend((r.l.div_euclid(TILE)..=(r.r - 1).div_euclid(TILE)).map(|x| (x, y)));
+            }
+        }
+        at_once(|| {
+            for (x, y) in tiles {
+                let tile = R::new(x * TILE, y * TILE, (x + 1) * TILE, (y + 1) * TILE).intersect(&all);
+                if let Some(d) = work.crop(&tile) {
+                    self.view.panes.iter().for_each(|p| p.set_tile((x, y), &tile, &d));
                 }
             }
+        });
+    }
+
+    /// `work` is a new one, showing something in `areas`.
+    pub(super) fn work_replaced(&self, areas: &[R]) {
+        at_once(|| {
+            self.view.panes.iter().for_each(Pane::clear);
+            self.work_changed(areas);
         });
     }
 
@@ -246,20 +263,26 @@ impl Overlay {
         }
     }
 
-    /// Cuts out `r`, at the resolution of the screen it is on.
-    fn cut(&self, r: &R) -> Option<(Dib, R)> {
-        let all = self.work.as_ref().unwrap_or(&self.shot);
+    /// Cuts out `r`, at the resolution of the screen it is on. None also if
+    /// there are annotations that could not be drawn.
+    pub(super) fn cut(&self, r: &R) -> Option<(Dib, R)> {
         let i = self.monitors.iter().position(|m| m.intersect(r) == *r);
         let n = i.map_or(1, |i| self.coarse.get(i).copied().unwrap_or(1));
-        if n == 1 {
-            return Some((all.crop(r)?, *r));
+        let mut r = *r;
+        if n > 1 {
+            // Whole pixels of that screen.
+            let m = self.monitors[i?];
+            let down = |v: i32, o: i32| o + (v - o).div_euclid(n) * n;
+            let up = |v: i32, o: i32| o - (o - v).div_euclid(n) * n;
+            r = R::new(down(r.l, m.l), down(r.t, m.t), up(r.r, m.l), up(r.b, m.t));
         }
-        // Whole pixels of that screen.
-        let m = self.monitors[i?];
-        let down = |v: i32, o: i32| o + (v - o).div_euclid(n) * n;
-        let up = |v: i32, o: i32| o - (o - v).div_euclid(n) * n;
-        let r = R::new(down(r.l, m.l), down(r.t, m.t), up(r.r, m.l), up(r.b, m.t));
-        Some((all.shrink(&r, n)?, r))
+        let (all, at) = match &self.work {
+            _ if self.shapes.is_empty() => (&self.shot, (0, 0)),
+            Some(w) if w.area().intersect(&r) == r => (&w.d, w.at),
+            _ => return None,
+        };
+        let part = r.offset(-at.0, -at.1);
+        Some((if n > 1 { all.shrink(&part, n)? } else { all.crop(&part)? }, r))
     }
 }
 
@@ -296,6 +319,25 @@ pub fn snip_and_pin(wait: &impl Fn(f64)) {
     if let Some(panel) = with(|o| o.view.panes[0].panel.clone()) {
         drag_on(&panel, (300.0, 200.0), (500.0, 320.0), wait);
     }
+}
+
+/// Memory before a snip, while selecting and while drawing in an area of
+/// 800 x 600; used by `--selftest`.
+pub fn usage(wait: impl Fn(f64), memory: impl Fn() -> f64) -> String {
+    let before = memory();
+    start(true, true, None, false);
+    let Some(panel) = with(|o| o.view.panes[0].panel.clone()) else { return "memory: no overlay".into() };
+    let none = NSEventModifierFlags::empty();
+    drag_on(&panel, (300.0, 200.0), (1099.0, 799.0), &wait);
+    wait(0.3);
+    let selected = memory();
+    key_on(&panel, "2", 19, none);
+    drag_on(&panel, (400.0, 300.0), (700.0, 500.0), &wait);
+    wait(0.3);
+    let drawing = memory();
+    cancel();
+    wait(0.3);
+    format!("memory: before a snip {before:.1}, selected {selected:.1}, drawing {drawing:.1}, after {:.1} MB", memory())
 }
 
 /// Takes a real screenshot and sends mouse and key events to the real windows,

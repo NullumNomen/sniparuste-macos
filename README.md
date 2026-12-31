@@ -150,6 +150,20 @@ of its own. With it, the permissions survive a rebuild.
 `sniparuste --selftest <folder>` checks the program on the real screen for about ten seconds.
 The pictures it writes show your screen.
 
+## Memory
+
+Measured on one Mac with a screen of 1920 × 1080, in megabytes, as Activity Monitor shows it.
+Larger and Retina screens need more, as the screenshot itself takes 4 bytes per pixel.
+
+| | |
+| :-- | --: |
+| Waiting in the menu bar | 12 |
+| While you select an area | about 24 |
+| While you draw in an area of 800 × 600 | about 28 |
+
+The screenshot is dropped as soon as you are done. A pin takes 4 bytes per pixel of its picture
+for the program and as much again for showing it; closed ones are kept compressed.
+
 ## Files
 
 | What | Where |
