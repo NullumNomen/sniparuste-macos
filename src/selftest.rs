@@ -77,6 +77,7 @@ pub fn run(dir: &str) {
     }
 
     if screen::allowed() {
+        let _ = writeln!(out, "{}", objc2::rc::autoreleasepool(|_| overlay::usage(wait, memory)));
         let (line, seen) = objc2::rc::autoreleasepool(|_| overlay::live(wait));
         let _ = writeln!(out, "{line}");
         for (name, d) in seen {
@@ -125,6 +126,8 @@ pub fn run(dir: &str) {
                 for tool in [Tool::Pen, Tool::Mosaic] {
                     let _ = writeln!(out, "  {}", overlay::scribble(&mut o, tool));
                 }
+                let _ = writeln!(out, "  {}", overlay::shift(&mut o));
+                show(&o, "moved");
             }
         });
     }

@@ -125,13 +125,18 @@ impl Mask {
     }
 
     pub fn blend(&self, d: &mut Dib, color: u32) {
+        self.blend_at(d, (0, 0), color);
+    }
+
+    /// The same if the corner of `d` is at `at`.
+    fn blend_at(&self, d: &mut Dib, at: (i32, i32), color: u32) {
         let (w, r) = (d.w as usize, self.r);
         if self.a.is_empty() {
             return;
         }
         let px = d.pixels_mut();
         for (i, row) in self.a.chunks_exact(r.w() as usize).enumerate() {
-            let out = &mut px[(r.t as usize + i) * w + r.l as usize..][..r.w() as usize];
+            let out = &mut px[((r.t - at.1) as usize + i) * w + (r.l - at.0) as usize..][..r.w() as usize];
             for (o, a) in out.iter_mut().zip(row) {
                 if *a > 0 {
                     *o = mix(*o, color, *a as u32);
@@ -179,9 +184,9 @@ fn smooth(p: &[P]) -> Vec<P> {
 /// Replaces `area` with blocks averaged from the untouched screenshot, so no
 /// original pixel shows through. With a mask, only pixels it touches change;
 /// they change fully, because soft edges would let the original through.
-fn mosaic(d: &mut Dib, shot: &Dib, area: &R, block: i32, mask: Option<&Mask>) {
+fn mosaic(d: &mut Dib, at: (i32, i32), shot: &Dib, area: &R, block: i32, mask: Option<&Mask>) {
     let all = shot.bounds();
-    let (w, src) = (shot.w as usize, shot.pixels());
+    let (w, src, wide) = (shot.w as usize, shot.pixels(), d.w as usize);
     let px = d.pixels_mut();
     for by in area.t.div_euclid(block)..=(area.b - 1).div_euclid(block) {
         for bx in area.l.div_euclid(block)..=(area.r - 1).div_euclid(block) {
@@ -202,7 +207,7 @@ fn mosaic(d: &mut Dib, shot: &Dib, area: &R, block: i32, mask: Option<&Mask>) {
             let n = (cell.w() * cell.h()).max(1) as u32;
             let c = (sum[0] / n) << 16 | (sum[1] / n) << 8 | sum[2] / n;
             for y in out.t..out.b {
-                let row = &mut px[y as usize * w + out.l as usize..][..out.w() as usize];
+                let row = &mut px[(y - at.1) as usize * wide + (out.l - at.0) as usize..][..out.w() as usize];
                 match mask {
                     None => row.fill(c),
                     Some(m) => {
@@ -313,6 +318,12 @@ impl Shape {
 
     /// Draws the part inside `clip`, which must lie within the bitmap.
     pub fn draw(&self, d: &mut Dib, shot: &Dib, clip: &R) {
+        self.draw_at(d, (0, 0), shot, clip);
+    }
+
+    /// The same if `d` is only a part of the picture, with its corner at `at`.
+    /// All else, `clip` too, still counts from the corner of the picture.
+    pub fn draw_at(&self, d: &mut Dib, at: (i32, i32), shot: &Dib, clip: &R) {
         let area = self.bounds().intersect(clip);
         if area.is_empty() {
             return;
@@ -321,8 +332,8 @@ impl Shape {
         let (a, b) = (f(&self.pts[0]), f(&self.pts[self.pts.len() - 1]));
         let half = self.size / 2.0;
         match self.kind {
-            Kind::Mosaic => return mosaic(d, shot, &area, self.size as i32, None),
-            Kind::Text => return self.draw_text(d, clip, &self.text, self.color, None),
+            Kind::Mosaic => return mosaic(d, at, shot, &area, self.size as i32, None),
+            Kind::Text => return self.draw_text(d, at, clip, &self.text, self.color, None),
             _ => {}
         }
         let mut m = Mask::new(area);
@@ -348,25 +359,25 @@ impl Shape {
             Kind::Mosaic | Kind::Text => {}
         }
         if self.kind == Kind::Smear {
-            return mosaic(d, shot, &area, self.size as i32, Some(&m));
+            return mosaic(d, at, shot, &area, self.size as i32, Some(&m));
         }
-        m.blend(d, self.color);
+        m.blend_at(d, at, self.color);
         if self.kind == Kind::Number {
             let r = R::from_points(self.pts[0], self.pts[0]).inflate(self.size as i32);
             // White or black digits, whichever reads better on the color.
             let luma = (self.color >> 16 & 0xFF) * 3 + (self.color >> 8 & 0xFF) * 6 + (self.color & 0xFF);
             let ink = if luma > 1700 { 0x202020 } else { 0xFFFFFF };
-            self.draw_text(d, clip, &self.text, ink, Some(r));
+            self.draw_text(d, at, clip, &self.text, ink, Some(r));
         }
     }
 
     /// At the first point, or centered in `center`.
-    fn draw_text(&self, d: &mut Dib, clip: &R, s: &str, color: u32, center: Option<R>) {
+    fn draw_text(&self, d: &mut Dib, at: (i32, i32), clip: &R, s: &str, color: u32, center: Option<R>) {
         let font = Font::new((self.size * if center.is_some() { 1.15 } else { 1.0 }) as i32);
         unsafe {
-            clipped(d.dc, clip, |dc| match center {
-                Some(r) => text(dc, &font, &r, s, color),
-                None => text_block(dc, &font, self.pts[0], s, color),
+            clipped(d.dc, &clip.offset(-at.0, -at.1), |dc| match center {
+                Some(r) => text(dc, &font, &r.offset(-at.0, -at.1), s, color),
+                None => text_block(dc, &font, (self.pts[0].0 - at.0, self.pts[0].1 - at.1), s, color),
             });
         }
     }
